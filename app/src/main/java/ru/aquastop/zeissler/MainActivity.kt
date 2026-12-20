@@ -61,16 +61,13 @@ class MainActivity : Activity() {
     private var page = "home"
     private val events = mutableListOf<String>()
     private var toneGenerator: ToneGenerator? = null
-
     private var currentScroll: ScrollView? = null
 
     private val handler = Handler(Looper.getMainLooper())
 
     private val freshnessChecker = object : Runnable {
         override fun run() {
-            if (page == "home") {
-                render()
-            }
+            if (page == "home") render()
             handler.postDelayed(this, 30_000)
         }
     }
@@ -130,16 +127,9 @@ class MainActivity : Activity() {
         weight: Float = 0f
     ) {
         val params = if (weight > 0f) {
-            LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                weight
-            )
+            LinearLayout.LayoutParams(0, -2, weight)
         } else {
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(-1, -2)
         }
         params.bottomMargin = dp(8)
         parent.addView(view, params)
@@ -176,9 +166,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Проверка актуальности состояния датчика.
-    // Для проводных датчиков в демонстрационной версии
-    // доступность считается постоянной.
     private fun isSensorAvailable(sensor: Sensor): Boolean {
         if (!sensor.wireless) return true
         if (!sensor.connected) return false
@@ -223,6 +210,7 @@ class MainActivity : Activity() {
             "journal" -> journalScreen(root)
             "settings" -> settingsScreen(root)
             "diagnostics" -> diagnosticsScreen(root)
+            "controller" -> controllerScreen(root)
         }
 
         setContentView(scroll)
@@ -234,15 +222,12 @@ class MainActivity : Activity() {
 
     private fun homeScreen(root: LinearLayout) {
         val header = row()
-
         val titleBlock = column()
-        add(titleBlock, text("АКВАСТОП", 25f, white, true))
-        add(titleBlock, text("ZEISSLER · CONTROL SYSTEM · 4.5", 10f, muted))
 
-        header.addView(
-            titleBlock,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
+        add(titleBlock, text("АКВАСТОП", 25f, white, true))
+        add(titleBlock, text("ZEISSLER · CONTROL SYSTEM · 4.6", 10f, muted))
+
+        header.addView(titleBlock, LinearLayout.LayoutParams(0, -2, 1f))
 
         val unavailable = unavailableCount()
 
@@ -264,7 +249,6 @@ class MainActivity : Activity() {
         add(root, section("СОСТОЯНИЕ СИСТЕМЫ"))
 
         val system = panel()
-
         val systemWarning = alarm ||
             sensors.any { it.wet } ||
             unavailable > 0
@@ -296,11 +280,7 @@ class MainActivity : Activity() {
                 true
             ))
         } else {
-            add(system, text(
-                "Все датчики доступны",
-                13f,
-                green
-            ))
+            add(system, text("Все датчики доступны", 13f, green))
         }
 
         add(root, system)
@@ -322,10 +302,7 @@ class MainActivity : Activity() {
         }
 
         add(root, section("ДАТЧИКИ ПРОТЕЧКИ"))
-
-        sensors.forEach { sensor ->
-            sensorCard(root, sensor)
-        }
+        sensors.forEach { sensor -> sensorCard(root, sensor) }
 
         add(root, section("АВАРИЙНОЕ УПРАВЛЕНИЕ"))
 
@@ -346,7 +323,6 @@ class MainActivity : Activity() {
 
         val allDry = sensors.none { it.wet }
         val allAvailable = sensors.all { isSensorAvailable(it) }
-
         val canReset = alarm && allDry && allAvailable
 
         add(alarmPanel, button(
@@ -384,10 +360,19 @@ class MainActivity : Activity() {
 
         add(root, alarmPanel)
 
+        add(root, button(
+            "ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА",
+            blue,
+            {
+                page = "controller"
+                render()
+            }
+        ))
+
         navigation(root)
 
         add(root, text(
-            "Демонстрационный режим · Контроллер пока не подключён",
+            "Демонстрационный режим · Реальный контроллер не подключён",
             10f,
             muted
         ))
@@ -412,26 +397,15 @@ class MainActivity : Activity() {
         ))
 
         val blocked = systemUnsafe()
-
         val controls = row()
 
         controls.addView(
-            button(
-                "ОТКРЫТЬ",
-                green,
-                { change(true) },
-                !isOpen && !blocked
-            ),
+            button("ОТКРЫТЬ", green, { change(true) }, !isOpen && !blocked),
             LinearLayout.LayoutParams(0, dp(52), 1f)
         )
 
         controls.addView(
-            button(
-                "ЗАКРЫТЬ",
-                red,
-                { change(false) },
-                isOpen
-            ),
+            button("ЗАКРЫТЬ", red, { change(false) }, isOpen),
             LinearLayout.LayoutParams(0, dp(52), 1f)
         )
 
@@ -443,32 +417,19 @@ class MainActivity : Activity() {
         add(root, box)
     }
 
-    private fun sensorCard(
-        root: LinearLayout,
-        sensor: Sensor
-    ) {
+    private fun sensorCard(root: LinearLayout, sensor: Sensor) {
         val box = panel()
-
         val top = row()
         val info = column()
 
-        add(info, text(
-            "${sensor.number}. ${sensor.name}",
-            14f,
-            white,
-            true
-        ))
-
+        add(info, text("${sensor.number}. ${sensor.name}", 14f, white, true))
         add(info, text(
             if (sensor.wireless) "РАДИОДАТЧИК" else "ПРОВОДНОЙ ДАТЧИК",
             10f,
             muted
         ))
 
-        top.addView(
-            info,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
+        top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
 
         val available = isSensorAvailable(sensor)
 
@@ -484,18 +445,13 @@ class MainActivity : Activity() {
             else -> green
         }
 
-        top.addView(text(
-            stateText,
-            12f,
-            stateColor,
-            true
-        ))
-
+        top.addView(text(stateText, 12f, stateColor, true))
         add(box, top)
 
         if (sensor.wireless) {
             add(box, text(
-                if (available) "Связь: есть" else "СОСТОЯНИЕ НЕИЗВЕСТНО · НЕТ СВЯЗИ",
+                if (available) "Связь: есть"
+                else "СОСТОЯНИЕ НЕИЗВЕСТНО · НЕТ СВЯЗИ",
                 12f,
                 if (available) green else red,
                 !available
@@ -526,16 +482,10 @@ class MainActivity : Activity() {
             add(box, batteryRow)
 
             val bar = View(this).apply {
-                background = background(
-                    if (low) orange else green,
-                    5
-                )
+                background = background(if (low) orange else green, 5)
             }
 
-            val barParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(6)
-            )
+            val barParams = LinearLayout.LayoutParams(-1, dp(6))
             barParams.bottomMargin = dp(8)
             box.addView(bar, barParams)
 
@@ -580,13 +530,136 @@ class MainActivity : Activity() {
                 }
             )
 
-            nav.addView(
-                b,
-                LinearLayout.LayoutParams(0, dp(48), 1f)
-            )
+            nav.addView(b, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
 
         add(root, nav)
+    }
+
+    private fun controllerInfo(
+        root: LinearLayout,
+        title: String,
+        status: String,
+        description: String,
+        statusColor: Int
+    ) {
+        val box = panel()
+
+        add(box, text(title, 16f, white, true))
+        add(box, text(status, 14f, statusColor, true))
+        add(box, text(description, 12f, muted))
+
+        add(root, box)
+    }
+
+    private fun controllerScreen(root: LinearLayout) {
+        add(root, text("ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА", 22f, white, true))
+
+        add(root, text(
+            "Информация о подготовке оборудования и каналов связи.",
+            13f,
+            muted
+        ))
+
+        val warning = panel()
+
+        add(warning, text(
+            "ДЕМОСТРАЦИОННЫЙ РЕЖИМ",
+            18f,
+            orange,
+            true
+        ))
+
+        add(warning, text(
+            "Контроллер пока не подключён к питанию и приложению. Информация на этом экране не является результатом реальной проверки оборудования.",
+            13f,
+            muted
+        ))
+
+        add(root, warning)
+
+        add(root, section("ОСНОВНОЕ ОБОРУДОВАНИЕ"))
+
+        controllerInfo(
+            root,
+            "Контроллер ZEISSLER ZSm.1300.02",
+            "НЕ ПОДКЛЮЧЁН",
+            "Контроллер пока не включён в работу. Обмен данными с приложением не выполняется.",
+            orange
+        )
+
+        add(root, section("КАНАЛЫ СВЯЗИ"))
+
+        controllerInfo(
+            root,
+            "Tuya / Smart Life",
+            "НЕ НАСТРОЕНА И НЕ ПРОВЕРЕНА",
+            "Подключение аккаунта, привязка устройства и проверка доступных функций ещё не выполнены.",
+            orange
+        )
+
+        controllerInfo(
+            root,
+            "Модуль радиодатчиков",
+            "РЕАЛЬНАЯ СВЯЗЬ НЕ ПРОВЕРЕНА",
+            "В системе предусмотрены пять датчиков: три проводных и два радиодатчика. Их реальные состояния пока не поступают в приложение.",
+            orange
+        )
+
+        controllerInfo(
+            root,
+            "Модуль расширения RS-485",
+            "ОБМЕН ДАННЫМИ НЕ ПРОВЕРЕН",
+            "Модуль предусмотрен в комплектации. Для интеграции потребуется подтвердить протокол обмена и команды контроллера.",
+            orange
+        )
+
+        add(root, section("СЛЕДУЮЩИЕ ЭТАПЫ"))
+
+        val steps = panel()
+
+        add(steps, text(
+            "1. Подключить питание контроллера.",
+            13f,
+            white
+        ))
+
+        add(steps, text(
+            "2. Проверить работу оборудования и добавить контроллер в Smart Life, если поддерживается выбранная схема подключения.",
+            13f,
+            white
+        ))
+
+        add(steps, text(
+            "3. Проверить доступные функции Tuya и фактические идентификаторы параметров устройства.",
+            13f,
+            white
+        ))
+
+        add(steps, text(
+            "4. Отдельно изучить протокол RS-485, если потребуется использовать этот канал.",
+            13f,
+            white
+        ))
+
+        add(steps, text(
+            "5. Проверить получение состояний датчиков и управление кранами на реальном оборудовании.",
+            13f,
+            white
+        ))
+
+        add(root, steps)
+
+        add(root, button(
+            "ВЕРНУТЬСЯ НА ГЛАВНУЮ",
+            blue,
+            {
+                page = "home"
+                render()
+            }
+        ))
+
+        navigation(root)
     }
 
     private fun resetAlarm() {
@@ -728,25 +801,17 @@ class MainActivity : Activity() {
             white
         ))
 
-        add(thresholdBox, button(
-            "УМЕНЬШИТЬ ПОРОГ",
-            card,
-            {
-                batteryThreshold = (batteryThreshold - 5).coerceAtLeast(5)
-                saveState()
-                render()
-            }
-        ))
+        add(thresholdBox, button("УМЕНЬШИТЬ ПОРОГ", card, {
+            batteryThreshold = (batteryThreshold - 5).coerceAtLeast(5)
+            saveState()
+            render()
+        }))
 
-        add(thresholdBox, button(
-            "УВЕЛИЧИТЬ ПОРОГ",
-            card,
-            {
-                batteryThreshold = (batteryThreshold + 5).coerceAtMost(50)
-                saveState()
-                render()
-            }
-        ))
+        add(thresholdBox, button("УВЕЛИЧИТЬ ПОРОГ", card, {
+            batteryThreshold = (batteryThreshold + 5).coerceAtMost(50)
+            saveState()
+            render()
+        }))
 
         add(root, thresholdBox)
 
@@ -795,6 +860,15 @@ class MainActivity : Activity() {
             "Демонстрационные проверки датчиков и радиосвязи. Изменения не управляют реальным контроллером.",
             13f,
             muted
+        ))
+
+        add(root, button(
+            "ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА",
+            blue,
+            {
+                page = "controller"
+                render()
+            }
         ))
 
         sensors.forEach { sensor ->
@@ -922,9 +996,9 @@ class MainActivity : Activity() {
             }
         }
 
-        // При запуске приложения опасное состояние
-        // не должно приводить к открытым кранам.
-        if (alarm || sensors.any { it.wet } || sensors.any { !isSensorAvailable(it) }) {
+        if (alarm || sensors.any { it.wet } ||
+            sensors.any { !isSensorAvailable(it) }) {
+
             if (alarm || sensors.any { it.wet }) {
                 alarm = true
             }
@@ -944,3 +1018,4 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 }
+  
