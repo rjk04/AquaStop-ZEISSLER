@@ -1,9 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Разрешение на сетевое взаимодействие -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Доступ к информации о Wi-Fi -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Проверка состояния сетевого подключения -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <application
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:label="АкваСтоп ZEISSLER">
+        android:allowBackup="true"
+        android:label="АкваСтоп ZEISSLER"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="true"
+        android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
@@ -15,6 +27,7 @@
             </intent-filter>
 
         </activity>
+
     </application>
 
 </manifest>
