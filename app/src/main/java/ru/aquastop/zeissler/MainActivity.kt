@@ -2,6 +2,8 @@ package ru.aquastop.zeissler
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,9 +14,14 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.net.wifi.WifiManager
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 private data class Sensor(
     val number: Int,
@@ -45,8 +52,6 @@ class MainActivity : Activity() {
         Sensor(5, "Ванна", true)
     )
 
-    // Состояния не задаются приложением.
-    // Они должны поступать от реального контроллера.
     private var coldOpen: Boolean? = null
     private var hotOpen: Boolean? = null
     private var alarm: Boolean? = null
@@ -57,8 +62,19 @@ class MainActivity : Activity() {
 
     private var page = "home"
     private val events = mutableListOf<String>()
-
     private var currentScroll: ScrollView? = null
+
+    // DIRECT WI-FI
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+
+    private var wifiChecking = false
+    private var wifiChecked = false
+    private var wifiName = "НЕ ОПРЕДЕЛЕНО"
+    private var phoneIp = "НЕ ОПРЕДЕЛЁН"
+    private var gatewayIp = "НЕ ОПРЕДЕЛЁН"
+    private var wifiResult = "ПРОВЕРКА НЕ ВЫПОЛНЯЛАСЬ"
+    private var portResults = mutableMapOf<Int, String>()
 
     private val prefs by lazy {
         getSharedPreferences("aquastop_settings", MODE_PRIVATE)
@@ -68,6 +84,11 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         loadSettings()
         render()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        networkExecutor.shutdownNow()
     }
 
     private fun dp(value: Int): Int =
@@ -121,7 +142,6 @@ class MainActivity : Activity() {
         } else {
             LinearLayout.LayoutParams(-1, -2)
         }
-
         params.bottomMargin = dp(8)
         parent.addView(view, params)
     }
@@ -159,6 +179,133 @@ class MainActivity : Activity() {
         }
     }
 
+    // DIRECT WI-FI: ПОЛУЧЕНИЕ ПАРАМЕТРОВ
+
+    private fun ipFromInt(value: Int): String {
+        return listOf(
+            value and 0xff,
+            (value shr 8) and 0xff,
+            (value shr 16) and 0xff,
+            (value shr 24) and 0xff
+        ).joinToString(".")
+    }
+
+    private fun readWifiInfo(): Boolean {
+        return try {
+            val manager = applicationContext.getSystemService(
+                WIFI_SERVICE
+            ) as WifiManager
+
+            val info = manager.connectionInfo
+            val dhcp = manager.dhcpInfo
+
+            wifiName = info.ssid
+                ?.replace("\"", "")
+                ?.takeIf {
+                    it.isNotBlank() &&
+                    it != "<unknown ssid>"
+                } ?: "ИМЯ СЕТИ НЕ ДОСТУПНО"
+
+            phoneIp = if (dhcp.ipAddress != 0) {
+                ipFromInt(dhcp.ipAddress)
+            } else {
+                "НЕ ОПРЕДЕЛЁН"
+            }
+
+            gatewayIp = if (dhcp.gateway != 0) {
+                ipFromInt(dhcp.gateway)
+            } else {
+                "НЕ ОПРЕДЕЛЁН"
+            }
+
+            dhcp.ipAddress != 0 && dhcp.gateway != 0
+        } catch (e: Exception) {
+            wifiResult = "ОШИБКА ЧТЕНИЯ WI-FI: ${e.message}"
+            false
+        }
+    }
+
+    // DIRECT WI-FI: ПРОВЕРКА TCP-ПОРТОВ
+
+    private fun checkPort(
+        host: String,
+        port: Int
+    ): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(
+                    InetSocketAddress(
+                        InetAddress.getByName(host),
+                        port
+                    ),
+                    1800
+                )
+                true
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun startWifiCheck() {
+
+        if (wifiChecking) return
+
+        wifiChecking = true
+        wifiChecked = false
+        wifiResult = "ПОЛУЧЕНИЕ СЕТЕВЫХ ПАРАМЕТРОВ..."
+        portResults.clear()
+        render()
+
+        networkExecutor.execute {
+
+            val infoAvailable = readWifiInfo()
+
+            if (!infoAvailable) {
+                mainHandler.post {
+                    wifiChecking = false
+                    wifiChecked = true
+                    wifiResult =
+                        "НЕ УДАЛОСЬ ПОЛУЧИТЬ ПАРАМЕТРЫ WI-FI"
+                    render()
+                }
+                return@execute
+            }
+
+            val host = gatewayIp
+            val ports = listOf(80, 6668, 8080)
+            val results = mutableMapOf<Int, String>()
+
+            for (port in ports) {
+                val opened = checkPort(host, port)
+                results[port] = if (opened) {
+                    "ОТКРЫТ"
+                } else {
+                    "НЕ ОТВЕЧАЕТ"
+                }
+            }
+
+            mainHandler.post {
+                portResults = results
+                wifiChecking = false
+                wifiChecked = true
+
+                val openedCount = results.values.count {
+                    it == "ОТКРЫТ"
+                }
+
+                wifiResult = when {
+                    openedCount > 0 ->
+                        "ОБНАРУЖЕНЫ ДОСТУПНЫЕ ПОРТЫ"
+                    else ->
+                        "TCP-ПОРТЫ НЕ ОТВЕЧАЮТ"
+                }
+
+                render()
+            }
+        }
+    }
+
     private fun isSensorAvailable(sensor: Sensor): Boolean {
         if (sensor.connected != true) return false
 
@@ -171,12 +318,6 @@ class MainActivity : Activity() {
 
     private fun unavailableCount(): Int {
         return sensors.count { !isSensorAvailable(it) }
-    }
-
-    private fun allSensorsKnown(): Boolean {
-        return sensors.all {
-            it.wet != null && isSensorAvailable(it)
-        }
     }
 
     private fun formatLastUpdate(timestamp: Long?): String {
@@ -224,7 +365,7 @@ class MainActivity : Activity() {
 
         add(titleBlock, text("АКВАСТОП", 25f, white, true))
         add(titleBlock, text(
-            "ZEISSLER · CONTROL SYSTEM · 4.8",
+            "ZEISSLER · CONTROL SYSTEM · 4.9",
             10f,
             muted
         ))
@@ -243,7 +384,6 @@ class MainActivity : Activity() {
         ))
 
         add(root, header)
-
         add(root, section("СОСТОЯНИЕ СИСТЕМЫ"))
 
         val system = panel()
@@ -288,25 +428,11 @@ class MainActivity : Activity() {
 
         add(root, section("УПРАВЛЕНИЕ КРАНАМИ"))
 
-        valveCard(
-            root,
-            "ХОЛОДНАЯ ВОДА · ХВС · №1",
-            coldOpen,
-            blue
-        )
-
-        valveCard(
-            root,
-            "ГОРЯЧАЯ ВОДА · ГВС · №2",
-            hotOpen,
-            orange
-        )
+        valveCard(root, "ХОЛОДНАЯ ВОДА · ХВС · №1", coldOpen, blue)
+        valveCard(root, "ГОРЯЧАЯ ВОДА · ГВС · №2", hotOpen, orange)
 
         add(root, section("ДАТЧИКИ ПРОТЕЧКИ"))
-
-        sensors.forEach {
-            sensorCard(root, it)
-        }
+        sensors.forEach { sensorCard(root, it) }
 
         add(root, section("АВАРИЙНОЕ УПРАВЛЕНИЕ"))
 
@@ -329,13 +455,7 @@ class MainActivity : Activity() {
             muted
         ))
 
-        add(alarmPanel, button(
-            "СБРОС АВАРИИ",
-            red,
-            {},
-            false
-        ))
-
+        add(alarmPanel, button("СБРОС АВАРИИ", red, {}, false))
         add(root, alarmPanel)
 
         add(root, button(
@@ -350,7 +470,7 @@ class MainActivity : Activity() {
         navigation(root)
 
         add(root, text(
-            "Версия 4.8 · Реальная интеграция ожидает подключения",
+            "Версия 4.9 · DIRECT WI-FI · Проверка локальной сети",
             10f,
             muted
         ))
@@ -444,20 +564,12 @@ class MainActivity : Activity() {
             else -> orange
         }
 
-        top.addView(text(
-            stateText,
-            12f,
-            stateColor,
-            true
-        ))
-
+        top.addView(text(stateText, 12f, stateColor, true))
         add(box, top)
 
         add(box, text(
-            when {
-                !available -> "СВЯЗЬ: НЕ ПОДТВЕРЖДЕНА"
-                else -> "СВЯЗЬ: ПОДТВЕРЖДЕНА"
-            },
+            if (available) "СВЯЗЬ: ПОДТВЕРЖДЕНА"
+            else "СВЯЗЬ: НЕ ПОДТВЕРЖДЕНА",
             12f,
             if (available) green else orange,
             true
@@ -529,7 +641,7 @@ class MainActivity : Activity() {
         add(root, nav)
     }
 
-    // ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА
+    // ИНФОРМАЦИОННАЯ КАРТОЧКА
 
     private fun controllerInfo(
         root: LinearLayout,
@@ -538,13 +650,13 @@ class MainActivity : Activity() {
         description: String
     ) {
         val box = panel()
-
         add(box, text(title, 16f, white, true))
         add(box, text(status, 14f, orange, true))
         add(box, text(description, 12f, muted))
-
         add(root, box)
     }
+
+    // DIRECT WI-FI: ЭКРАН ПОДКЛЮЧЕНИЯ
 
     private fun controllerScreen(root: LinearLayout) {
 
@@ -556,44 +668,116 @@ class MainActivity : Activity() {
         ))
 
         add(root, text(
-            "Состояние реального подключения оборудования.",
-            13f,
-            muted
+            "ZEISSLER · DIRECT WI-FI · VERSION 4.9",
+            12f,
+            blue,
+            true
         ))
 
         val warning = panel()
 
         add(warning, text(
-            "РЕАЛЬНАЯ СВЯЗЬ НЕ УСТАНОВЛЕНА",
+            "ПРЯМОЕ WI-FI-ПОДКЛЮЧЕНИЕ",
             17f,
-            orange,
+            blue,
             true
         ))
 
         add(warning, text(
-            "Приложение пока не получает подтверждённые данные от контроллера ZEISSLER. Автоматическое управление оборудованием не выполняется.",
+            "Приложение проверяет локальную сеть телефона и доступность сетевых портов шлюза. Эта проверка не является подтверждением протокола управления ZEISSLER.",
             13f,
             muted
         ))
 
         add(root, warning)
 
+        add(root, button(
+            if (wifiChecking) "ИДЁТ ПРОВЕРКА..."
+            else "НАЙТИ КОНТРОЛЛЕР",
+            blue,
+            {
+                startWifiCheck()
+            },
+            !wifiChecking
+        ))
+
+        add(root, section("ПАРАМЕТРЫ WI-FI"))
+
+        val network = panel()
+
+        add(network, text(
+            "Имя сети",
+            12f,
+            muted
+        ))
+        add(network, text(wifiName, 16f, white, true))
+
+        add(network, text(
+            "IP-адрес телефона",
+            12f,
+            muted
+        ))
+        add(network, text(phoneIp, 16f, white, true))
+
+        add(network, text(
+            "Шлюз Wi-Fi",
+            12f,
+            muted
+        ))
+        add(network, text(gatewayIp, 18f, blue, true))
+
+        add(root, network)
+
+        add(root, section("РЕЗУЛЬТАТ ПРОВЕРКИ"))
+
+        val result = panel()
+
+        add(result, text(
+            wifiResult,
+            16f,
+            if (wifiChecking) blue
+            else if (wifiChecked && portResults.values.any { it == "ОТКРЫТ" })
+                green
+            else orange,
+            true
+        ))
+
+        if (wifiChecking) {
+            add(result, text(
+                "Проверяем сетевые порты. Подождите...",
+                12f,
+                muted
+            ))
+        }
+
+        if (wifiChecked) {
+            listOf(80, 6668, 8080).forEach { port ->
+                add(result, text(
+                    "TCP $port: " +
+                        (portResults[port] ?: "НЕ ПРОВЕРЕН"),
+                    13f,
+                    if (portResults[port] == "ОТКРЫТ")
+                        green else orange,
+                    true
+                ))
+            }
+
+            add(result, text(
+                "Открытый порт показывает только доступность TCP-соединения. Назначение службы ещё не установлено.",
+                11f,
+                muted
+            ))
+        }
+
+        add(root, result)
+
         add(root, section("ОСНОВНОЕ ОБОРУДОВАНИЕ"))
 
         controllerInfo(
             root,
             "ZEISSLER ZSm.1300.02",
-            "НЕТ ПОДТВЕРЖДЁННОГО ПОДКЛЮЧЕНИЯ",
-            "Реальный обмен данными с контроллером ещё не реализован."
-        )
-
-        add(root, section("КАНАЛЫ СВЯЗИ"))
-
-        controllerInfo(
-            root,
-            "Tuya / Smart Life",
-            "НЕ НАСТРОЕНА",
-            "Требуется интеграция официального Tuya SDK или подтверждённого локального интерфейса."
+            "ПРОТОКОЛ УПРАВЛЕНИЯ НЕ ПОДТВЕРЖДЁН",
+            "Локальное сетевое обнаружение проверяется. Реальные команды пока не отправляются."
         )
 
         controllerInfo(
@@ -607,44 +791,8 @@ class MainActivity : Activity() {
             root,
             "Модуль RS-485",
             "ОБМЕН НЕ РЕАЛИЗОВАН",
-            "Для подключения необходим подтверждённый протокол обмена, адреса устройств и команды."
+            "Для подключения необходим подтверждённый протокол обмена."
         )
-
-        add(root, section("СЛЕДУЮЩИЕ ЭТАПЫ"))
-
-        val steps = panel()
-
-        add(steps, text(
-            "1. Подтвердить способ подключения контроллера.",
-            13f,
-            white
-        ))
-
-        add(steps, text(
-            "2. Получить доступ к протоколу Tuya или RS-485.",
-            13f,
-            white
-        ))
-
-        add(steps, text(
-            "3. Получить реальные состояния датчиков.",
-            13f,
-            white
-        ))
-
-        add(steps, text(
-            "4. Проверить идентификаторы и команды двух кранов.",
-            13f,
-            white
-        ))
-
-        add(steps, text(
-            "5. Реализовать защищённое управление и подтверждение выполнения команд.",
-            13f,
-            white
-        ))
-
-        add(root, steps)
 
         add(root, button(
             "ВЕРНУТЬСЯ НА ГЛАВНУЮ",
@@ -662,12 +810,7 @@ class MainActivity : Activity() {
 
     private fun journalScreen(root: LinearLayout) {
 
-        add(root, text(
-            "ЖУРНАЛ СОБЫТИЙ",
-            23f,
-            white,
-            true
-        ))
+        add(root, text("ЖУРНАЛ СОБЫТИЙ", 23f, white, true))
 
         if (events.isEmpty()) {
             val box = panel()
@@ -710,12 +853,7 @@ class MainActivity : Activity() {
 
     private fun settingsScreen(root: LinearLayout) {
 
-        add(root, text(
-            "НАСТРОЙКИ",
-            23f,
-            white,
-            true
-        ))
+        add(root, text("НАСТРОЙКИ", 23f, white, true))
 
         sensors.forEach { sensor ->
 
@@ -831,12 +969,7 @@ class MainActivity : Activity() {
 
     private fun diagnosticsScreen(root: LinearLayout) {
 
-        add(root, text(
-            "ДИАГНОСТИКА",
-            23f,
-            white,
-            true
-        ))
+        add(root, text("ДИАГНОСТИКА", 23f, white, true))
 
         add(root, text(
             "Только отображение подтверждённых данных. Тестовые переключатели и имитация оборудования удалены.",
@@ -855,12 +988,7 @@ class MainActivity : Activity() {
 
         val system = panel()
 
-        add(system, text(
-            "Контроллер",
-            15f,
-            white,
-            true
-        ))
+        add(system, text("Контроллер", 15f, white, true))
 
         add(system, text(
             if (controllerConnected) "ПОДКЛЮЧЁН"
@@ -966,37 +1094,28 @@ class MainActivity : Activity() {
                 sensor.name
             ) ?: sensor.name
 
-            // Не загружаем старые тестовые состояния.
             sensor.wet = null
             sensor.connected = null
             sensor.battery = null
             sensor.lastUpdate = null
         }
 
-        // Старые состояния кранов и аварий
-        // из демонстрационных версий не используются.
         coldOpen = null
         hotOpen = null
         alarm = null
-
         controllerConnected = false
-
-        // Старые демонстрационные события не загружаются.
         events.clear()
     }
 
     private fun saveEvents() {
         prefs.edit()
             .putString(
-                "real_events_v48",
+                "real_events_v49",
                 events.joinToString("\n")
             )
             .apply()
     }
 
-    // Этот метод предназначен для будущего обработчика
-    // реальных событий контроллера.
-    // Он не вызывается никакими тестовыми кнопками.
     private fun recordRealEvent(message: String) {
         val time = SimpleDateFormat(
             "dd.MM.yyyy HH:mm:ss",
@@ -1011,5 +1130,4 @@ class MainActivity : Activity() {
 
         saveEvents()
     }
-
 }
