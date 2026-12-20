@@ -1,4 +1,3 @@
-
 package ru.aquastop.zeissler
 
 import android.app.Activity
@@ -38,26 +37,68 @@ class MainActivity : Activity() {
 
     private val events = mutableListOf<String>()
 
+    private val prefs by lazy {
+        getSharedPreferences("aquastop_settings", MODE_PRIVATE)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val saved = getSharedPreferences(
-            "aquastop_settings", MODE_PRIVATE
-        ).getString("events", "") ?: ""
-
-        events.addAll(
-            saved.split("\n").filter { it.isNotBlank() }
-        )
-
+        loadState()
         render()
     }
 
-    private fun saveEvents() {
-        getSharedPreferences(
-            "aquastop_settings", MODE_PRIVATE
-        ).edit()
-            .putString("events", events.joinToString("\n"))
-            .apply()
+    private fun loadState() {
+        val savedEvents = prefs.getString("events", "") ?: ""
+
+        events.addAll(
+            savedEvents.split("\n").filter { it.isNotBlank() }
+        )
+
+        coldOpen = prefs.getBoolean("coldOpen", false)
+        hotOpen = prefs.getBoolean("hotOpen", false)
+        alarm = prefs.getBoolean("alarm", false)
+
+        sensors.forEach { sensor ->
+            val prefix = "sensor_${sensor.number}_"
+
+            sensor.wet = prefs.getBoolean(prefix + "wet", false)
+            sensor.connected = prefs.getBoolean(
+                prefix + "connected", true
+            )
+            sensor.battery = prefs.getInt(
+                prefix + "battery", sensor.battery
+            ).coerceIn(0, 100)
+        }
+
+        // После аварии краны не должны открываться автоматически.
+        if (alarm || sensors.any { it.wet }) {
+            alarm = true
+            coldOpen = false
+            hotOpen = false
+        }
+    }
+
+    private fun saveState() {
+        val editor = prefs.edit()
+
+        editor.putString("events", events.joinToString("\n"))
+        editor.putBoolean("coldOpen", coldOpen)
+        editor.putBoolean("hotOpen", hotOpen)
+        editor.putBoolean("alarm", alarm)
+
+        sensors.forEach { sensor ->
+            val prefix = "sensor_${sensor.number}_"
+
+            editor.putBoolean(prefix + "wet", sensor.wet)
+            editor.putBoolean(
+                prefix + "connected", sensor.connected
+            )
+            editor.putInt(
+                prefix + "battery", sensor.battery
+            )
+        }
+
+        editor.apply()
     }
 
     private fun dp(value: Int): Int =
@@ -94,15 +135,12 @@ class MainActivity : Activity() {
         color: Int = Color.rgb(35, 45, 60),
         bold: Boolean = false
     ): TextView {
-
         return TextView(this).apply {
             text = value
             textSize = size
             setTextColor(color)
 
-            if (bold) {
-                setTypeface(null, Typeface.BOLD)
-            }
+            if (bold) setTypeface(null, Typeface.BOLD)
 
             setPadding(0, dp(3), 0, dp(3))
         }
@@ -113,7 +151,6 @@ class MainActivity : Activity() {
         color: Int = Color.rgb(30, 110, 190),
         callback: () -> Unit
     ): Button {
-
         return Button(this).apply {
             text = caption
             textSize = 12f
@@ -126,10 +163,7 @@ class MainActivity : Activity() {
             }
 
             setPadding(dp(8), 0, dp(8), 0)
-
-            setOnClickListener {
-                callback()
-            }
+            setOnClickListener { callback() }
         }
     }
 
@@ -138,12 +172,7 @@ class MainActivity : Activity() {
         value: String
     ) {
         parent.addView(
-            text(
-                value,
-                19f,
-                Color.rgb(25, 45, 70),
-                true
-            )
+            text(value, 19f, Color.rgb(25, 45, 70), true)
         )
     }
 
@@ -161,7 +190,7 @@ class MainActivity : Activity() {
             events.removeAt(events.lastIndex)
         }
 
-        saveEvents()
+        saveState()
     }
 
     private fun triggerLeak(sensor: Sensor) {
@@ -172,83 +201,88 @@ class MainActivity : Activity() {
             coldOpen = false
             hotOpen = false
 
-            log(
-                "ТРЕВОГА: ${sensor.name}. Оба крана закрыты."
-            )
+            log("ТРЕВОГА: ${sensor.name}. Оба крана закрыты.")
         } else {
             log("${sensor.name}: датчик сухой.")
         }
 
+        saveState()
         render()
     }
 
     private fun resetAlarm() {
-
         if (sensors.any { it.wet }) {
-
-            log(
-                "Сброс невозможен: есть активный датчик."
-            )
-
+            log("Сброс невозможен: есть активный датчик.")
         } else if (alarm) {
-
             alarm = false
             coldOpen = false
             hotOpen = false
 
-            log(
-                "Авария сброшена. Краны остаются закрытыми."
-            )
-
+            log("Авария сброшена. Краны остаются закрытыми.")
         } else {
-
             log("Активной аварии нет.")
         }
 
+        saveState()
         render()
     }
 
-    private fun setValve(
-        cold: Boolean,
-        open: Boolean
-    ) {
-
+    private fun setValve(cold: Boolean, open: Boolean) {
         if (alarm) {
-
-            log(
-                "Открытие запрещено: авария не сброшена."
-            )
-
+            log("Открытие запрещено: авария не сброшена.")
         } else if (cold) {
-
             coldOpen = open
-
-            log(
-                "Кран ХВС ${if (open) "открыт" else "закрыт"} вручную."
-            )
-
+            log("Кран ХВС ${if (open) "открыт" else "закрыт"} вручную.")
         } else {
-
             hotOpen = open
+            log("Кран ГВС ${if (open) "открыт" else "закрыт"} вручную.")
+        }
 
+        saveState()
+        render()
+    }
+
+    private fun toggleConnection(sensor: Sensor) {
+        sensor.connected = !sensor.connected
+
+        log(
+            "Радиодатчик №${sensor.number}: " +
+            if (sensor.connected) "связь восстановлена."
+            else "ПОТЕРЯ СВЯЗИ!"
+        )
+
+        saveState()
+        render()
+    }
+
+    private fun changeBattery(sensor: Sensor, amount: Int) {
+        val oldValue = sensor.battery
+
+        sensor.battery = (sensor.battery + amount).coerceIn(0, 100)
+
+        if (oldValue == sensor.battery) {
+            log("Датчик №${sensor.number}: заряд уже ${sensor.battery}%.")
+        } else {
             log(
-                "Кран ГВС ${if (open) "открыт" else "закрыт"} вручную."
+                "Датчик №${sensor.number}: заряд батареи " +
+                "${sensor.battery}%."
             )
         }
 
+        if (oldValue > 20 && sensor.battery <= 20) {
+            log("ВНИМАНИЕ: низкий заряд батареи датчика №${sensor.number}!")
+        }
+
+        saveState()
         render()
     }
 
     private fun render() {
-
         val scroll = ScrollView(this)
 
-        scroll.setBackgroundColor(
-            Color.rgb(242, 245, 249)
-        )
+        scroll.setBackgroundColor(Color.rgb(242, 245, 249))
 
         val page = LinearLayout(this)
-
         page.orientation = LinearLayout.VERTICAL
 
         page.setPadding(
@@ -268,7 +302,7 @@ class MainActivity : Activity() {
 
         page.addView(
             text(
-                "Система защиты от протечек • Версия 4.1",
+                "Система защиты от протечек • Версия 4.2",
                 13f,
                 Color.GRAY
             )
@@ -277,10 +311,7 @@ class MainActivity : Activity() {
         addSpace(page)
 
         val demo = card()
-
-        demo.setBackgroundColor(
-            Color.rgb(255, 246, 220)
-        )
+        demo.setBackgroundColor(Color.rgb(255, 246, 220))
 
         demo.addView(
             text(
@@ -296,7 +327,6 @@ class MainActivity : Activity() {
         page.addView(demo)
 
         val status = card()
-
         addTitle(status, "Состояние системы")
 
         status.addView(
@@ -319,31 +349,42 @@ class MainActivity : Activity() {
             )
         )
 
+        val offlineCount = sensors.count {
+            it.wireless && !it.connected
+        }
+
+        val lowBatteryCount = sensors.count {
+            it.wireless && it.battery <= 20
+        }
+
+        status.addView(
+            text(
+                "Радиодатчики без связи: $offlineCount из 2",
+                13f,
+                if (offlineCount > 0) Color.RED else Color.DKGRAY
+            )
+        )
+
+        status.addView(
+            text(
+                "Низкий заряд батареи: $lowBatteryCount из 2",
+                13f,
+                if (lowBatteryCount > 0) Color.rgb(190, 105, 25)
+                else Color.DKGRAY
+            )
+        )
+
         page.addView(status)
 
         val sensorCard = card()
-
         addTitle(sensorCard, "Датчики протечки")
 
         sensors.forEach { sensor ->
-
             val row = LinearLayout(this)
-
-            row.orientation = LinearLayout.HORIZONTAL
+            row.orientation = LinearLayout.VERTICAL
             row.gravity = Gravity.CENTER_VERTICAL
 
-            val info = LinearLayout(this)
-
-            info.orientation = LinearLayout.VERTICAL
-
-            info.layoutParams =
-                LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                )
-
-            info.addView(
+            row.addView(
                 text(
                     "№${sensor.number} • ${sensor.name}",
                     14f,
@@ -352,39 +393,111 @@ class MainActivity : Activity() {
                 )
             )
 
-            val state =
-                if (sensor.wet) "ПРОТЕЧКА!"
-                else "Норма • Сухо"
+            val state = if (sensor.wet) "ПРОТЕЧКА!" else "Норма • Сухо"
 
-            val stateColor =
-                if (sensor.wet) Color.RED
-                else Color.rgb(20, 140, 75)
-
-            var details = state
-
-            if (sensor.wireless) {
-
-                details +=
-                    " • ${if (sensor.connected) "Связь есть" else "Нет связи"}"
-
-                details +=
-                    " • Батарея ${sensor.battery}%"
-
-            } else {
-
-                details += " • Проводной"
-            }
-
-            info.addView(
-                text(details, 12f, stateColor)
+            row.addView(
+                text(
+                    state,
+                    13f,
+                    if (sensor.wet) Color.RED
+                    else Color.rgb(20, 140, 75)
+                )
             )
 
-            row.addView(info)
+            if (sensor.wireless) {
+                val connectionText =
+                    if (sensor.connected) "На связи"
+                    else "НЕТ СВЯЗИ"
+
+                row.addView(
+                    text(
+                        "Связь: $connectionText",
+                        13f,
+                        if (sensor.connected) Color.rgb(20, 140, 75)
+                        else Color.RED,
+                        true
+                    )
+                )
+
+                val batteryText =
+                    "Батарея: ${sensor.battery}%" +
+                    if (sensor.battery <= 20) " • НИЗКИЙ ЗАРЯД"
+                    else ""
+
+                row.addView(
+                    text(
+                        batteryText,
+                        13f,
+                        if (sensor.battery <= 20)
+                            Color.rgb(190, 105, 25)
+                        else
+                            Color.DKGRAY
+                    )
+                )
+
+                row.addView(
+                    action(
+                        if (sensor.connected)
+                            "Имитировать потерю связи"
+                        else
+                            "Восстановить связь",
+                        Color.rgb(100, 110, 125)
+                    ) {
+                        toggleConnection(sensor)
+                    }
+                )
+
+                addSpace(row)
+
+                val batteryButtons = LinearLayout(this)
+                batteryButtons.orientation = LinearLayout.HORIZONTAL
+                batteryButtons.gravity = Gravity.CENTER_VERTICAL
+
+                batteryButtons.addView(
+                    action(
+                        "Разрядить −10%",
+                        Color.rgb(190, 105, 25)
+                    ) {
+                        changeBattery(sensor, -10)
+                    },
+                    LinearLayout.LayoutParams(
+                        0,
+                        dp(48),
+                        1f
+                    )
+                )
+
+                batteryButtons.addView(
+                    View(this),
+                    LinearLayout.LayoutParams(dp(8), 1)
+                )
+
+                batteryButtons.addView(
+                    action(
+                        "Зарядить +10%",
+                        Color.rgb(30, 140, 85)
+                    ) {
+                        changeBattery(sensor, 10)
+                    },
+                    LinearLayout.LayoutParams(
+                        0,
+                        dp(48),
+                        1f
+                    )
+                )
+
+                row.addView(batteryButtons)
+            } else {
+                row.addView(
+                    text("Проводной датчик", 12f, Color.GRAY)
+                )
+            }
+
+            addSpace(row)
 
             row.addView(
                 action(
-                    if (sensor.wet) "Высушить"
-                    else "Тест тревоги",
+                    if (sensor.wet) "Высушить" else "Тест тревоги",
                     if (sensor.wet)
                         Color.rgb(30, 140, 85)
                     else
@@ -395,34 +508,26 @@ class MainActivity : Activity() {
             )
 
             sensorCard.addView(row)
-
             addSpace(sensorCard)
         }
 
         page.addView(sensorCard)
 
         val valveCard = card()
-
         addTitle(valveCard, "Управление кранами")
 
         valveCard.addView(
             text(
                 "ХВС: ${if (coldOpen) "ОТКРЫТ" else "ЗАКРЫТ"}",
                 15f,
-                if (coldOpen)
-                    Color.rgb(20, 130, 70)
-                else
-                    Color.RED,
+                if (coldOpen) Color.rgb(20, 130, 70) else Color.RED,
                 true
             )
         )
 
         valveCard.addView(
             action(
-                if (coldOpen)
-                    "Закрыть ХВС"
-                else
-                    "Открыть ХВС"
+                if (coldOpen) "Закрыть ХВС" else "Открыть ХВС"
             ) {
                 setValve(true, !coldOpen)
             }
@@ -434,20 +539,14 @@ class MainActivity : Activity() {
             text(
                 "ГВС: ${if (hotOpen) "ОТКРЫТ" else "ЗАКРЫТ"}",
                 15f,
-                if (hotOpen)
-                    Color.rgb(20, 130, 70)
-                else
-                    Color.RED,
+                if (hotOpen) Color.rgb(20, 130, 70) else Color.RED,
                 true
             )
         )
 
         valveCard.addView(
             action(
-                if (hotOpen)
-                    "Закрыть ГВС"
-                else
-                    "Открыть ГВС"
+                if (hotOpen) "Закрыть ГВС" else "Открыть ГВС"
             ) {
                 setValve(false, !hotOpen)
             }
@@ -456,7 +555,6 @@ class MainActivity : Activity() {
         page.addView(valveCard)
 
         val resetCard = card()
-
         addTitle(resetCard, "Аварийное управление")
 
         resetCard.addView(
@@ -478,25 +576,15 @@ class MainActivity : Activity() {
         page.addView(resetCard)
 
         val logCard = card()
-
         addTitle(logCard, "Журнал событий")
 
         if (events.isEmpty()) {
-
             logCard.addView(
-                text(
-                    "Событий пока нет.",
-                    13f,
-                    Color.GRAY
-                )
+                text("Событий пока нет.", 13f, Color.GRAY)
             )
-
         } else {
-
             events.forEach {
-                logCard.addView(
-                    text("• $it", 13f)
-                )
+                logCard.addView(text("• $it", 13f))
             }
         }
 
@@ -505,9 +593,8 @@ class MainActivity : Activity() {
                 "Очистить журнал",
                 Color.rgb(100, 110, 125)
             ) {
-
                 events.clear()
-                saveEvents()
+                saveState()
                 render()
             }
         )
