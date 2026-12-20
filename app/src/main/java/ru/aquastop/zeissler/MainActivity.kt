@@ -2,6 +2,8 @@ package ru.aquastop.zeissler
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -15,6 +17,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private data class Sensor(
     val number: Int,
@@ -22,7 +27,8 @@ private data class Sensor(
     val wireless: Boolean,
     var wet: Boolean = false,
     var connected: Boolean = true,
-    var battery: Int = 100
+    var battery: Int = 100,
+    var lastUpdate: Long = System.currentTimeMillis()
 )
 
 class MainActivity : Activity() {
@@ -56,6 +62,19 @@ class MainActivity : Activity() {
     private val events = mutableListOf<String>()
     private var toneGenerator: ToneGenerator? = null
 
+    private var currentScroll: ScrollView? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val freshnessChecker = object : Runnable {
+        override fun run() {
+            if (page == "home") {
+                render()
+            }
+            handler.postDelayed(this, 30_000)
+        }
+    }
+
     private val prefs by lazy {
         getSharedPreferences("aquastop_settings", MODE_PRIVATE)
     }
@@ -64,6 +83,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         loadState()
         render()
+        handler.postDelayed(freshnessChecker, 30_000)
     }
 
     private fun dp(value: Int): Int =
@@ -156,7 +176,39 @@ class MainActivity : Activity() {
         }
     }
 
+    // Проверка актуальности состояния датчика.
+    // Для проводных датчиков в демонстрационной версии
+    // доступность считается постоянной.
+    private fun isSensorAvailable(sensor: Sensor): Boolean {
+        if (!sensor.wireless) return true
+        if (!sensor.connected) return false
+
+        val age = System.currentTimeMillis() - sensor.lastUpdate
+        val timeoutMillis = connectionTimeout * 60_000L
+
+        return age >= 0 && age <= timeoutMillis
+    }
+
+    private fun unavailableCount(): Int {
+        return sensors.count { !isSensorAvailable(it) }
+    }
+
+    private fun systemUnsafe(): Boolean {
+        return alarm ||
+            sensors.any { it.wet } ||
+            sensors.any { !isSensorAvailable(it) }
+    }
+
+    private fun formatLastUpdate(timestamp: Long): String {
+        return SimpleDateFormat(
+            "dd.MM.yyyy HH:mm:ss",
+            Locale.getDefault()
+        ).format(Date(timestamp))
+    }
+
     private fun render() {
+        val previousScroll = currentScroll?.scrollY ?: 0
+
         val root = column().apply {
             setBackgroundColor(bg)
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -164,6 +216,7 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this)
         scroll.addView(root)
+        currentScroll = scroll
 
         when (page) {
             "home" -> homeScreen(root)
@@ -173,6 +226,10 @@ class MainActivity : Activity() {
         }
 
         setContentView(scroll)
+
+        scroll.post {
+            scroll.scrollTo(0, previousScroll)
+        }
     }
 
     private fun homeScreen(root: LinearLayout) {
@@ -180,50 +237,76 @@ class MainActivity : Activity() {
 
         val titleBlock = column()
         add(titleBlock, text("АКВАСТОП", 25f, white, true))
-        add(titleBlock, text("ZEISSLER · CONTROL SYSTEM · 4.4", 10f, muted))
+        add(titleBlock, text("ZEISSLER · CONTROL SYSTEM · 4.5", 10f, muted))
 
         header.addView(
             titleBlock,
             LinearLayout.LayoutParams(0, -2, 1f)
         )
 
-        val status = if (alarm) "АВАРИЯ" else "НОРМА"
-        val statusColor = if (alarm) red else green
-        header.addView(
-            text(status, 13f, statusColor, true)
-        )
+        val unavailable = unavailableCount()
+
+        val status = when {
+            alarm -> "АВАРИЯ"
+            unavailable > 0 -> "НЕТ СВЯЗИ"
+            else -> "НОРМА"
+        }
+
+        val statusColor = when {
+            alarm -> red
+            unavailable > 0 -> orange
+            else -> green
+        }
+
+        header.addView(text(status, 13f, statusColor, true))
         add(root, header)
 
         add(root, section("СОСТОЯНИЕ СИСТЕМЫ"))
 
         val system = panel()
+
+        val systemWarning = alarm ||
+            sensors.any { it.wet } ||
+            unavailable > 0
+
         add(system, text(
-            if (alarm) "ТРЕБУЕТСЯ ВНИМАНИЕ" else "АВАРИЙ НЕТ",
+            when {
+                alarm -> "ТРЕБУЕТСЯ ВНИМАНИЕ"
+                unavailable > 0 -> "НЕ ВСЕ ДАТЧИКИ ДОСТУПНЫ"
+                else -> "АВАРИЙ НЕТ"
+            },
             23f,
-            if (alarm) red else green,
+            if (systemWarning) orange else green,
             true
         ))
 
         val wetCount = sensors.count { it.wet }
+
         add(system, text(
             "Мокрых датчиков: $wetCount из 5",
             13f,
             muted
         ))
 
-        val disconnected = sensors.count { it.wireless && !it.connected }
-        if (disconnected > 0) {
+        if (unavailable > 0) {
             add(system, text(
-                "Потеря связи: $disconnected",
+                "Недоступных датчиков: $unavailable",
                 13f,
                 orange,
                 true
+            ))
+        } else {
+            add(system, text(
+                "Все датчики доступны",
+                13f,
+                green
             ))
         }
 
         add(root, system)
 
         add(root, section("УПРАВЛЕНИЕ КРАНАМИ"))
+
         valveCard(root, "ХОЛОДНАЯ ВОДА · ХВС · №1", coldOpen, blue) {
             coldOpen = it
             saveState()
@@ -247,6 +330,7 @@ class MainActivity : Activity() {
         add(root, section("АВАРИЙНОЕ УПРАВЛЕНИЕ"))
 
         val alarmPanel = panel()
+
         add(alarmPanel, text(
             if (alarm) "Авария активна" else "Аварийный сброс",
             17f,
@@ -255,12 +339,15 @@ class MainActivity : Activity() {
         ))
 
         add(alarmPanel, text(
-            "Сброс возможен только после устранения протечки и высыхания всех датчиков. После сброса краны останутся закрытыми.",
+            "Перед сбросом устраните причину протечки, осмотрите место аварии и убедитесь, что все датчики сухие и доступны. После сброса краны останутся закрытыми.",
             12f,
             muted
         ))
 
-        val canReset = alarm && sensors.none { it.wet }
+        val allDry = sensors.none { it.wet }
+        val allAvailable = sensors.all { isSensorAvailable(it) }
+
+        val canReset = alarm && allDry && allAvailable
 
         add(alarmPanel, button(
             "СБРОС АВАРИИ",
@@ -269,9 +356,27 @@ class MainActivity : Activity() {
             canReset
         ))
 
-        if (alarm && sensors.any { it.wet }) {
+        if (alarm && !allDry) {
             add(alarmPanel, text(
-                "Сначала необходимо устранить протечку.",
+                "Сброс запрещён: обнаружена протечка.",
+                12f,
+                orange,
+                true
+            ))
+        }
+
+        if (alarm && !allAvailable) {
+            add(alarmPanel, text(
+                "Сброс запрещён: дождитесь восстановления связи со всеми радиодатчиками.",
+                12f,
+                orange,
+                true
+            ))
+        }
+
+        if (!alarm && unavailable > 0) {
+            add(alarmPanel, text(
+                "Открытие кранов заблокировано до восстановления связи.",
                 12f,
                 orange
             ))
@@ -280,6 +385,7 @@ class MainActivity : Activity() {
         add(root, alarmPanel)
 
         navigation(root)
+
         add(root, text(
             "Демонстрационный режим · Контроллер пока не подключён",
             10f,
@@ -295,7 +401,9 @@ class MainActivity : Activity() {
         change: (Boolean) -> Unit
     ) {
         val box = panel()
+
         add(box, text(name, 14f, white, true))
+
         add(box, text(
             if (isOpen) "СОСТОЯНИЕ: ОТКРЫТ" else "СОСТОЯНИЕ: ЗАКРЫТ",
             19f,
@@ -303,23 +411,32 @@ class MainActivity : Activity() {
             true
         ))
 
-        val blocked = alarm || sensors.any { it.wet }
+        val blocked = systemUnsafe()
 
         val controls = row()
+
         controls.addView(
-            button("ОТКРЫТЬ", green, { change(true) },
-                !isOpen && !blocked),
+            button(
+                "ОТКРЫТЬ",
+                green,
+                { change(true) },
+                !isOpen && !blocked
+            ),
             LinearLayout.LayoutParams(0, dp(52), 1f)
         )
 
         controls.addView(
-            button("ЗАКРЫТЬ", red, { change(false) },
-                isOpen),
+            button(
+                "ЗАКРЫТЬ",
+                red,
+                { change(false) },
+                isOpen
+            ),
             LinearLayout.LayoutParams(0, dp(52), 1f)
         )
 
         controls.getChildAt(0).setOnClickListener {
-            if (!alarm && sensors.none { it.wet }) change(true)
+            if (!systemUnsafe()) change(true)
         }
 
         add(box, controls)
@@ -353,10 +470,24 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, -2, 1f)
         )
 
+        val available = isSensorAvailable(sensor)
+
+        val stateText = when {
+            sensor.wet -> "ПРОТЕЧКА"
+            !available -> "НЕТ СВЯЗИ"
+            else -> "СУХО"
+        }
+
+        val stateColor = when {
+            sensor.wet -> red
+            !available -> orange
+            else -> green
+        }
+
         top.addView(text(
-            if (sensor.wet) "ПРОТЕЧКА" else "СУХО",
+            stateText,
             12f,
-            if (sensor.wet) red else green,
+            stateColor,
             true
         ))
 
@@ -364,24 +495,34 @@ class MainActivity : Activity() {
 
         if (sensor.wireless) {
             add(box, text(
-                if (sensor.connected) "Связь: есть" else "НЕТ СВЯЗИ",
+                if (available) "Связь: есть" else "СОСТОЯНИЕ НЕИЗВЕСТНО · НЕТ СВЯЗИ",
                 12f,
-                if (sensor.connected) green else red
+                if (available) green else red,
+                !available
+            ))
+
+            add(box, text(
+                "Последний сигнал: ${formatLastUpdate(sensor.lastUpdate)}",
+                11f,
+                muted
             ))
 
             val batteryRow = row()
+
             batteryRow.addView(
                 text("Аккумулятор", 12f, muted),
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
 
             val low = sensor.battery <= batteryThreshold
+
             batteryRow.addView(text(
                 "${sensor.battery}%",
                 15f,
                 if (low) orange else green,
                 true
             ))
+
             add(box, batteryRow)
 
             val bar = View(this).apply {
@@ -390,7 +531,13 @@ class MainActivity : Activity() {
                     5
                 )
             }
-            add(box, bar)
+
+            val barParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(6)
+            )
+            barParams.bottomMargin = dp(8)
+            box.addView(bar, barParams)
 
             if (low) {
                 add(box, text(
@@ -400,6 +547,12 @@ class MainActivity : Activity() {
                     true
                 ))
             }
+        } else {
+            add(box, text(
+                "Последнее обновление: ${formatLastUpdate(sensor.lastUpdate)}",
+                11f,
+                muted
+            ))
         }
 
         add(root, box)
@@ -409,6 +562,7 @@ class MainActivity : Activity() {
         add(root, section("РАЗДЕЛЫ"))
 
         val nav = row()
+
         val items = listOf(
             "Главная" to "home",
             "Журнал" to "journal",
@@ -425,6 +579,7 @@ class MainActivity : Activity() {
                     render()
                 }
             )
+
             nav.addView(
                 b,
                 LinearLayout.LayoutParams(0, dp(48), 1f)
@@ -436,7 +591,13 @@ class MainActivity : Activity() {
 
     private fun resetAlarm() {
         if (sensors.any { it.wet }) {
-            log("Сброс запрещён: датчики не сухие")
+            log("Сброс запрещён: обнаружена протечка")
+            render()
+            return
+        }
+
+        if (sensors.any { !isSensorAvailable(it) }) {
+            log("Сброс запрещён: не все датчики доступны")
             render()
             return
         }
@@ -447,13 +608,14 @@ class MainActivity : Activity() {
         coldOpen = false
         hotOpen = false
 
-        log("Авария сброшена вручную. Краны закрыты")
+        log("Авария сброшена вручную. Оба крана закрыты")
         saveState()
         render()
     }
 
     private fun triggerLeak(sensor: Sensor) {
         sensor.wet = !sensor.wet
+        sensor.lastUpdate = System.currentTimeMillis()
 
         if (sensor.wet) {
             alarm = true
@@ -465,10 +627,12 @@ class MainActivity : Activity() {
             if (soundEnabled) {
                 try {
                     toneGenerator?.release()
+
                     toneGenerator = ToneGenerator(
                         AudioManager.STREAM_ALARM,
                         100
                     )
+
                     toneGenerator?.startTone(
                         ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD,
                         1000
@@ -485,10 +649,10 @@ class MainActivity : Activity() {
     }
 
     private fun log(message: String) {
-        val time = java.text.SimpleDateFormat(
+        val time = SimpleDateFormat(
             "dd.MM.yyyy HH:mm:ss",
-            java.util.Locale.getDefault()
-        ).format(java.util.Date())
+            Locale.getDefault()
+        ).format(Date())
 
         events.add(0, "$time — $message")
 
@@ -526,6 +690,7 @@ class MainActivity : Activity() {
 
         sensors.forEach { sensor ->
             val box = panel()
+
             add(box, text(
                 "Название датчика №${sensor.number}",
                 13f,
@@ -544,6 +709,7 @@ class MainActivity : Activity() {
 
             add(box, button("СОХРАНИТЬ НАЗВАНИЕ", blue, {
                 val newName = input.text.toString().trim()
+
                 if (newName.isNotEmpty()) {
                     sensor.name = newName
                     log("Изменено название датчика №${sensor.number}")
@@ -555,6 +721,7 @@ class MainActivity : Activity() {
         }
 
         val thresholdBox = panel()
+
         add(thresholdBox, text(
             "Порог низкого заряда аккумулятора: $batteryThreshold%",
             14f,
@@ -584,6 +751,7 @@ class MainActivity : Activity() {
         add(root, thresholdBox)
 
         val timeoutBox = panel()
+
         add(timeoutBox, text(
             "Тайм-аут потери связи: $connectionTimeout мин.",
             14f,
@@ -608,6 +776,7 @@ class MainActivity : Activity() {
             text = "Звуковая сигнализация"
             setTextColor(white)
             isChecked = soundEnabled
+
             setOnCheckedChangeListener { _, checked ->
                 soundEnabled = checked
                 saveState()
@@ -615,6 +784,7 @@ class MainActivity : Activity() {
         }
 
         add(root, sound)
+
         navigation(root)
     }
 
@@ -622,13 +792,14 @@ class MainActivity : Activity() {
         add(root, text("ДИАГНОСТИКА", 23f, white, true))
 
         add(root, text(
-            "Демонстрационные проверки датчиков и радиосвязи.",
+            "Демонстрационные проверки датчиков и радиосвязи. Изменения не управляют реальным контроллером.",
             13f,
             muted
         ))
 
         sensors.forEach { sensor ->
             val box = panel()
+
             add(box, text(
                 "Датчик №${sensor.number}: ${sensor.name}",
                 14f,
@@ -652,6 +823,8 @@ class MainActivity : Activity() {
 
                 add(box, button("ИЗМЕНИТЬ ЗАРЯД", blue, {
                     sensor.battery = (sensor.battery - 10).coerceAtLeast(0)
+                    sensor.lastUpdate = System.currentTimeMillis()
+
                     log("Изменён заряд датчика №${sensor.number}: ${sensor.battery}%")
                     render()
                 }))
@@ -662,12 +835,18 @@ class MainActivity : Activity() {
                     orange,
                     {
                         sensor.connected = !sensor.connected
+
+                        if (sensor.connected) {
+                            sensor.lastUpdate = System.currentTimeMillis()
+                        }
+
                         log(
                             if (sensor.connected)
                                 "Связь восстановлена: ${sensor.name}"
                             else
                                 "Потеря связи: ${sensor.name}"
                         )
+
                         render()
                     }
                 ))
@@ -685,16 +864,19 @@ class MainActivity : Activity() {
         editor.putBoolean("cold", coldOpen)
         editor.putBoolean("hot", hotOpen)
         editor.putBoolean("alarm", alarm)
+
         editor.putInt("threshold", batteryThreshold)
         editor.putInt("timeout", connectionTimeout)
         editor.putBoolean("sound", soundEnabled)
 
         sensors.forEach { sensor ->
             val p = "sensor_${sensor.number}_"
+
             editor.putString(p + "name", sensor.name)
             editor.putBoolean(p + "wet", sensor.wet)
             editor.putBoolean(p + "connected", sensor.connected)
             editor.putInt(p + "battery", sensor.battery)
+            editor.putLong(p + "lastUpdate", sensor.lastUpdate)
         }
 
         editor.putString("events", events.joinToString("\n"))
@@ -720,9 +902,15 @@ class MainActivity : Activity() {
 
             sensor.wet = prefs.getBoolean(p + "wet", false)
             sensor.connected = prefs.getBoolean(p + "connected", true)
+
             sensor.battery = prefs.getInt(
                 p + "battery",
                 sensor.battery
+            )
+
+            sensor.lastUpdate = prefs.getLong(
+                p + "lastUpdate",
+                System.currentTimeMillis()
             )
         }
 
@@ -734,8 +922,13 @@ class MainActivity : Activity() {
             }
         }
 
-        if (alarm || sensors.any { it.wet }) {
-            alarm = true
+        // При запуске приложения опасное состояние
+        // не должно приводить к открытым кранам.
+        if (alarm || sensors.any { it.wet } || sensors.any { !isSensorAvailable(it) }) {
+            if (alarm || sensors.any { it.wet }) {
+                alarm = true
+            }
+
             coldOpen = false
             hotOpen = false
             saveState()
@@ -743,8 +936,11 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(freshnessChecker)
+
         toneGenerator?.release()
         toneGenerator = null
+
         super.onDestroy()
     }
 }
