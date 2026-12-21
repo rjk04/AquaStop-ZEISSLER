@@ -14,24 +14,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.net.wifi.WifiManager
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.Executors
-
-private data class Sensor(
-    val number: Int,
-    var name: String,
-    val wireless: Boolean,
-    var wet: Boolean? = null,
-    var connected: Boolean? = null,
-    var battery: Int? = null,
-    var lastUpdate: Long? = null
-)
 
 class MainActivity : Activity() {
 
@@ -44,45 +29,38 @@ class MainActivity : Activity() {
     private val red = Color.rgb(239, 100, 80)
     private val white = Color.WHITE
 
-    private val sensors = mutableListOf(
-        Sensor(1, "Посудомоечная машина", false),
-        Sensor(2, "Под мойкой", false),
-        Sensor(3, "Бойлер", false),
-        Sensor(4, "Стиральная машина", true),
-        Sensor(5, "Ванна", true)
-    )
+    private val serverUrl =
+        "https://aquastop-tuya.rustamovjk04.workers.dev"
 
-    private var coldOpen: Boolean? = null
-    private var hotOpen: Boolean? = null
-    private var alarm: Boolean? = null
-    private var controllerConnected = false
-
-    private var batteryThreshold = 20
-    private var connectionTimeout = 5
-
-    private var page = "home"
-    private val events = mutableListOf<String>()
-    private var currentScroll: ScrollView? = null
-
-    // DIRECT WI-FI
     private val mainHandler = Handler(Looper.getMainLooper())
     private val networkExecutor = Executors.newSingleThreadExecutor()
-
-    private var wifiChecking = false
-    private var wifiChecked = false
-    private var wifiName = "НЕ ОПРЕДЕЛЕНО"
-    private var phoneIp = "НЕ ОПРЕДЕЛЁН"
-    private var gatewayIp = "НЕ ОПРЕДЕЛЁН"
-    private var wifiResult = "ПРОВЕРКА НЕ ВЫПОЛНЯЛАСЬ"
-    private var portResults = mutableMapOf<Int, String>()
 
     private val prefs by lazy {
         getSharedPreferences("aquastop_settings", MODE_PRIVATE)
     }
 
+    private var page = "home"
+    private var apiKey = ""
+    private var loading = false
+    private var controllerOnline: Boolean? = null
+    private var deviceName = "Не получено"
+    private var deviceId = "Не получено"
+    private var waterSensorState = "НЕИЗВЕСТНО"
+    private var lastMessage = "Сервер ещё не проверялся"
+    private var specificationFunctions = 0
+    private var lastCheckTime = "Нет проверки"
+
+    private val sensorNames = listOf(
+        "Посудомоечная машина",
+        "Под мойкой",
+        "Бойлер",
+        "Стиральная машина",
+        "Ванна"
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        loadSettings()
+        apiKey = prefs.getString("aquastop_api_key", "") ?: ""
         render()
     }
 
@@ -94,17 +72,14 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
-    private fun background(
-        color: Int,
-        radius: Int = 14
-    ): GradientDrawable {
+    private fun rounded(color: Int, radius: Int = 14): GradientDrawable {
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = dp(radius).toFloat()
         }
     }
 
-    private fun text(
+    private fun makeText(
         value: String,
         size: Float = 16f,
         color: Int = white,
@@ -119,18 +94,16 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun column(): LinearLayout {
-        return LinearLayout(this).apply {
+    private fun column(): LinearLayout =
+        LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-    }
 
-    private fun row(): LinearLayout {
-        return LinearLayout(this).apply {
+    private fun row(): LinearLayout =
+        LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-    }
 
     private fun add(
         parent: LinearLayout,
@@ -142,35 +115,29 @@ class MainActivity : Activity() {
         } else {
             LinearLayout.LayoutParams(-1, -2)
         }
+
         params.bottomMargin = dp(8)
         parent.addView(view, params)
     }
 
-    private fun section(title: String): TextView {
-        return text(title, 17f, white, true).apply {
-            setPadding(dp(3), dp(12), dp(3), dp(8))
-        }
-    }
-
-    private fun panel(): LinearLayout {
-        return column().apply {
+    private fun panel(): LinearLayout =
+        column().apply {
             setPadding(dp(13), dp(12), dp(13), dp(12))
-            background = this@MainActivity.background(card)
+            background = rounded(card)
         }
-    }
 
-    private fun button(
+    private fun actionButton(
         title: String,
         color: Int,
-        action: () -> Unit,
-        enabled: Boolean = true
+        enabled: Boolean = true,
+        action: () -> Unit
     ): Button {
         return Button(this).apply {
             text = title
             textSize = 12f
             isAllCaps = false
             setTextColor(white)
-            background = this@MainActivity.background(color, 10)
+            background = rounded(color, 10)
             isEnabled = enabled
             alpha = if (enabled) 1f else 0.4f
             setOnClickListener {
@@ -179,159 +146,11 @@ class MainActivity : Activity() {
         }
     }
 
-    // DIRECT WI-FI: ПОЛУЧЕНИЕ ПАРАМЕТРОВ
-
-    private fun ipFromInt(value: Int): String {
-        return listOf(
-            value and 0xff,
-            (value shr 8) and 0xff,
-            (value shr 16) and 0xff,
-            (value shr 24) and 0xff
-        ).joinToString(".")
-    }
-
-    private fun readWifiInfo(): Boolean {
-        return try {
-            val manager = applicationContext.getSystemService(
-                WIFI_SERVICE
-            ) as WifiManager
-
-            val info = manager.connectionInfo
-            val dhcp = manager.dhcpInfo
-
-            wifiName = info.ssid
-                ?.replace("\"", "")
-                ?.takeIf {
-                    it.isNotBlank() &&
-                    it != "<unknown ssid>"
-                } ?: "ИМЯ СЕТИ НЕ ДОСТУПНО"
-
-            phoneIp = if (dhcp.ipAddress != 0) {
-                ipFromInt(dhcp.ipAddress)
-            } else {
-                "НЕ ОПРЕДЕЛЁН"
-            }
-
-            gatewayIp = if (dhcp.gateway != 0) {
-                ipFromInt(dhcp.gateway)
-            } else {
-                "НЕ ОПРЕДЕЛЁН"
-            }
-
-            dhcp.ipAddress != 0 && dhcp.gateway != 0
-        } catch (e: Exception) {
-            wifiResult = "ОШИБКА ЧТЕНИЯ WI-FI: ${e.message}"
-            false
-        }
-    }
-
-    // DIRECT WI-FI: ПРОВЕРКА TCP-ПОРТОВ
-
-    private fun checkPort(
-        host: String,
-        port: Int
-    ): Boolean {
-        return try {
-            Socket().use { socket ->
-                socket.connect(
-                    InetSocketAddress(
-                        InetAddress.getByName(host),
-                        port
-                    ),
-                    1800
-                )
-                true
-            }
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun startWifiCheck() {
-
-        if (wifiChecking) return
-
-        wifiChecking = true
-        wifiChecked = false
-        wifiResult = "ПОЛУЧЕНИЕ СЕТЕВЫХ ПАРАМЕТРОВ..."
-        portResults.clear()
-        render()
-
-        networkExecutor.execute {
-
-            val infoAvailable = readWifiInfo()
-
-            if (!infoAvailable) {
-                mainHandler.post {
-                    wifiChecking = false
-                    wifiChecked = true
-                    wifiResult =
-                        "НЕ УДАЛОСЬ ПОЛУЧИТЬ ПАРАМЕТРЫ WI-FI"
-                    render()
-                }
-                return@execute
-            }
-
-            val host = gatewayIp
-            val ports = listOf(80, 6668, 8080)
-            val results = mutableMapOf<Int, String>()
-
-            for (port in ports) {
-                val opened = checkPort(host, port)
-                results[port] = if (opened) {
-                    "ОТКРЫТ"
-                } else {
-                    "НЕ ОТВЕЧАЕТ"
-                }
-            }
-
-            mainHandler.post {
-                portResults = results
-                wifiChecking = false
-                wifiChecked = true
-
-                val openedCount = results.values.count {
-                    it == "ОТКРЫТ"
-                }
-
-                wifiResult = when {
-                    openedCount > 0 ->
-                        "ОБНАРУЖЕНЫ ДОСТУПНЫЕ ПОРТЫ"
-                    else ->
-                        "TCP-ПОРТЫ НЕ ОТВЕЧАЮТ"
-                }
-
-                render()
-            }
-        }
-    }
-
-    private fun isSensorAvailable(sensor: Sensor): Boolean {
-        if (sensor.connected != true) return false
-
-        val timestamp = sensor.lastUpdate ?: return false
-        val age = System.currentTimeMillis() - timestamp
-
-        return age >= 0 &&
-            age <= connectionTimeout * 60_000L
-    }
-
-    private fun unavailableCount(): Int {
-        return sensors.count { !isSensorAvailable(it) }
-    }
-
-    private fun formatLastUpdate(timestamp: Long?): String {
-        if (timestamp == null) return "Нет данных"
-
-        return SimpleDateFormat(
-            "dd.MM.yyyy HH:mm:ss",
-            Locale.getDefault()
-        ).format(Date(timestamp))
+    private fun section(parent: LinearLayout, title: String) {
+        add(parent, makeText(title, 17f, white, true))
     }
 
     private fun render() {
-        val previousScroll = currentScroll?.scrollY ?: 0
-
         val root = column().apply {
             setBackgroundColor(bg)
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -339,795 +158,499 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this)
         scroll.addView(root)
-        currentScroll = scroll
 
         when (page) {
             "home" -> homeScreen(root)
-            "journal" -> journalScreen(root)
-            "settings" -> settingsScreen(root)
+            "connection" -> connectionScreen(root)
             "diagnostics" -> diagnosticsScreen(root)
-            "controller" -> controllerScreen(root)
         }
 
         setContentView(scroll)
-
-        scroll.post {
-            scroll.scrollTo(0, previousScroll)
-        }
     }
-
-    // ГЛАВНЫЙ ЭКРАН
 
     private fun homeScreen(root: LinearLayout) {
+        add(root, makeText("АКВАСТОП", 26f, white, true))
 
-        val header = row()
-        val titleBlock = column()
-
-        add(titleBlock, text("АКВАСТОП", 25f, white, true))
-        add(titleBlock, text(
-            "ZEISSLER · CONTROL SYSTEM · 4.9",
-            10f,
-            muted
-        ))
-
-        header.addView(
-            titleBlock,
-            LinearLayout.LayoutParams(0, -2, 1f)
+        add(
+            root,
+            makeText(
+                "ZEISSLER · TUYA CLOUD · VERSION 5.0",
+                10f,
+                muted
+            )
         )
 
-        header.addView(text(
-            if (controllerConnected) "СВЯЗЬ ЕСТЬ"
-            else "НЕТ СВЯЗИ",
-            13f,
-            if (controllerConnected) green else orange,
-            true
-        ))
+        val status = panel()
 
-        add(root, header)
-        add(root, section("СОСТОЯНИЕ СИСТЕМЫ"))
+        val stateText = when {
+            controllerOnline == true -> "КОНТРОЛЛЕР В СЕТИ"
+            controllerOnline == false -> "КОНТРОЛЛЕР НЕ В СЕТИ"
+            else -> "СВЯЗЬ ЕЩЁ НЕ ПРОВЕРЕНА"
+        }
 
-        val system = panel()
+        val stateColor = when (controllerOnline) {
+            true -> green
+            false -> red
+            null -> orange
+        }
 
-        add(system, text(
-            when {
-                alarm == true -> "АВАРИЯ"
-                !controllerConnected -> "КОНТРОЛЛЕР НЕ ПОДКЛЮЧЁН"
-                alarm == false -> "СОСТОЯНИЕ ПОЛУЧЕНО"
-                else -> "СОСТОЯНИЕ НЕИЗВЕСТНО"
-            },
-            19f,
-            when {
-                alarm == true -> red
-                controllerConnected -> green
-                else -> orange
-            },
-            true
-        ))
+        add(status, makeText(stateText, 18f, stateColor, true))
+        add(status, makeText(lastMessage, 13f, muted))
 
-        add(system, text(
-            "Подтверждённых данных от контроллера: " +
-                if (controllerConnected) "есть" else "нет",
-            13f,
-            muted
-        ))
+        add(
+            status,
+            makeText("Последняя проверка: $lastCheckTime", 11f, muted)
+        )
 
-        add(system, text(
-            "Недоступных датчиков: ${unavailableCount()} из 5",
-            13f,
-            orange
-        ))
+        add(root, status)
 
-        add(system, text(
-            "Мокрых датчиков: " +
-                "${sensors.count { it.wet == true }} из 5",
-            13f,
-            muted
-        ))
+        section(root, "ДАННЫЕ КОНТРОЛЛЕРА")
 
-        add(root, system)
+        val device = panel()
 
-        add(root, section("УПРАВЛЕНИЕ КРАНАМИ"))
+        add(
+            device,
+            makeText("Устройство: $deviceName", 14f, white, true)
+        )
 
-        valveCard(root, "ХОЛОДНАЯ ВОДА · ХВС · №1", coldOpen, blue)
-        valveCard(root, "ГОРЯЧАЯ ВОДА · ГВС · №2", hotOpen, orange)
+        add(
+            device,
+            makeText("Device ID: $deviceId", 11f, muted)
+        )
 
-        add(root, section("ДАТЧИКИ ПРОТЕЧКИ"))
-        sensors.forEach { sensorCard(root, it) }
+        add(
+            device,
+            makeText("Состояние water_sensor_state:", 12f, muted)
+        )
 
-        add(root, section("АВАРИЙНОЕ УПРАВЛЕНИЕ"))
+        val dpColor = when (waterSensorState) {
+            "ALARM" -> red
+            "NORMAL" -> green
+            else -> orange
+        }
 
-        val alarmPanel = panel()
+        add(
+            device,
+            makeText(waterSensorState, 20f, dpColor, true)
+        )
 
-        add(alarmPanel, text(
-            when (alarm) {
-                true -> "АВАРИЯ ПОДТВЕРЖДЕНА"
-                false -> "АВАРИЯ НЕ ПОДТВЕРЖДЕНА"
-                null -> "НЕТ ДАННЫХ О СОСТОЯНИИ АВАРИИ"
-            },
-            16f,
-            if (alarm == true) red else orange,
-            true
-        ))
+        add(
+            device,
+            makeText(
+                "Это общий DP контроллера. Он пока не позволяет определить, какой именно из пяти датчиков сработал.",
+                11f,
+                muted
+            )
+        )
 
-        add(alarmPanel, text(
-            "Сброс аварии будет доступен после реализации реального обмена с контроллером и получения подтверждённых состояний всех датчиков.",
-            12f,
-            muted
-        ))
+        add(root, device)
 
-        add(alarmPanel, button("СБРОС АВАРИИ", red, {}, false))
-        add(root, alarmPanel)
+        section(root, "ДАТЧИКИ ПРОТЕЧКИ")
 
-        add(root, button(
-            "ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА",
-            blue,
-            {
-                page = "controller"
-                render()
-            }
-        ))
+        sensorNames.forEachIndexed { index, name ->
+            val box = panel()
 
-        navigation(root)
+            add(
+                box,
+                makeText("${index + 1}. $name", 14f, white, true)
+            )
 
-        add(root, text(
-            "Версия 4.9 · DIRECT WI-FI · Проверка локальной сети",
-            10f,
-            muted
-        ))
-    }
+            add(
+                box,
+                makeText("СОСТОЯНИЕ: НЕТ ОТДЕЛЬНЫХ ДАННЫХ", 12f, orange)
+            )
 
-    // КАРТОЧКИ КРАНОВ
+            add(root, box)
+        }
 
-    private fun valveCard(
-        root: LinearLayout,
-        name: String,
-        isOpen: Boolean?,
-        color: Int
-    ) {
-        val box = panel()
+        section(root, "КРАНЫ")
 
-        add(box, text(name, 14f, white, true))
+        val valves = panel()
 
-        add(box, text(
-            when (isOpen) {
-                true -> "СОСТОЯНИЕ: ОТКРЫТ"
-                false -> "СОСТОЯНИЕ: ЗАКРЫТ"
-                null -> "СОСТОЯНИЕ: НЕИЗВЕСТНО"
-            },
-            18f,
-            if (isOpen == null) orange else color,
-            true
-        ))
+        add(
+            valves,
+            makeText("ХВС — состояние не получено", 14f, orange, true)
+        )
 
-        add(box, text(
-            "Управление недоступно: нет подтверждённого канала связи с контроллером.",
-            12f,
-            muted
-        ))
+        add(
+            valves,
+            makeText("ГВС — состояние не получено", 14f, orange, true)
+        )
+
+        add(
+            valves,
+            makeText(
+                "Управление клапанами заблокировано, пока не найдены и не проверены реальные команды контроллера.",
+                12f,
+                muted
+            )
+        )
 
         val controls = row()
 
         controls.addView(
-            button("ОТКРЫТЬ", green, {}, false),
-            LinearLayout.LayoutParams(0, dp(52), 1f)
+            actionButton("ОТКРЫТЬ ХВС", green, false) {},
+            LinearLayout.LayoutParams(0, dp(50), 1f)
         )
 
         controls.addView(
-            button("ЗАКРЫТЬ", red, {}, false),
-            LinearLayout.LayoutParams(0, dp(52), 1f)
+            actionButton("ОТКРЫТЬ ГВС", green, false) {},
+            LinearLayout.LayoutParams(0, dp(50), 1f)
         )
 
-        add(box, controls)
-        add(root, box)
-    }
+        add(valves, controls)
+        add(root, valves)
 
-    // КАРТОЧКИ ДАТЧИКОВ
-
-    private fun sensorCard(
-        root: LinearLayout,
-        sensor: Sensor
-    ) {
-        val box = panel()
-        val top = row()
-        val info = column()
-
-        add(info, text(
-            "${sensor.number}. ${sensor.name}",
-            14f,
-            white,
-            true
-        ))
-
-        add(info, text(
-            if (sensor.wireless) "РАДИОДАТЧИК"
-            else "ПРОВОДНОЙ ДАТЧИК",
-            10f,
-            muted
-        ))
-
-        top.addView(
-            info,
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-
-        val available = isSensorAvailable(sensor)
-
-        val stateText = when {
-            sensor.wet == true -> "ПРОТЕЧКА"
-            sensor.wet == false && available -> "СУХО"
-            else -> "НЕИЗВЕСТНО"
-        }
-
-        val stateColor = when {
-            sensor.wet == true -> red
-            sensor.wet == false && available -> green
-            else -> orange
-        }
-
-        top.addView(text(stateText, 12f, stateColor, true))
-        add(box, top)
-
-        add(box, text(
-            if (available) "СВЯЗЬ: ПОДТВЕРЖДЕНА"
-            else "СВЯЗЬ: НЕ ПОДТВЕРЖДЕНА",
-            12f,
-            if (available) green else orange,
-            true
-        ))
-
-        add(box, text(
-            "Последний реальный сигнал: " +
-                formatLastUpdate(sensor.lastUpdate),
-            11f,
-            muted
-        ))
-
-        if (sensor.wireless) {
-            val battery = sensor.battery
-
-            add(box, text(
-                "Заряд аккумулятора: " +
-                    (battery?.let { "$it%" } ?: "НЕТ ДАННЫХ"),
-                13f,
-                if (battery == null) orange
-                else if (battery <= batteryThreshold) orange
-                else green,
-                true
-            ))
-
-            if (battery != null && battery <= batteryThreshold) {
-                add(box, text(
-                    "НИЗКИЙ ЗАРЯД АККУМУЛЯТОРА",
-                    11f,
-                    orange,
-                    true
-                ))
+        add(
+            root,
+            actionButton(
+                if (loading) "ПОЛУЧЕНИЕ ДАННЫХ..." else "ОБНОВИТЬ ДАННЫЕ TUYA",
+                blue,
+                !loading
+            ) {
+                refreshTuya()
             }
-        }
-
-        add(root, box)
-    }
-
-    // НАВИГАЦИЯ
-
-    private fun navigation(root: LinearLayout) {
-        add(root, section("РАЗДЕЛЫ"))
-
-        val nav = row()
-
-        val items = listOf(
-            "Главная" to "home",
-            "Журнал" to "journal",
-            "Настройки" to "settings",
-            "Диагностика" to "diagnostics"
         )
 
-        items.forEach { item ->
-            val b = button(
-                item.first,
-                if (page == item.second) blue else card,
-                {
-                    page = item.second
-                    render()
-                }
-            )
-
-            nav.addView(
-                b,
-                LinearLayout.LayoutParams(0, dp(48), 1f)
-            )
-        }
-
-        add(root, nav)
-    }
-
-    // ИНФОРМАЦИОННАЯ КАРТОЧКА
-
-    private fun controllerInfo(
-        root: LinearLayout,
-        title: String,
-        status: String,
-        description: String
-    ) {
-        val box = panel()
-        add(box, text(title, 16f, white, true))
-        add(box, text(status, 14f, orange, true))
-        add(box, text(description, 12f, muted))
-        add(root, box)
-    }
-
-    // DIRECT WI-FI: ЭКРАН ПОДКЛЮЧЕНИЯ
-
-    private fun controllerScreen(root: LinearLayout) {
-
-        add(root, text(
-            "ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА",
-            22f,
-            white,
-            true
-        ))
-
-        add(root, text(
-            "ZEISSLER · DIRECT WI-FI · VERSION 4.9",
-            12f,
-            blue,
-            true
-        ))
-
-        val warning = panel()
-
-        add(warning, text(
-            "ПРЯМОЕ WI-FI-ПОДКЛЮЧЕНИЕ",
-            17f,
-            blue,
-            true
-        ))
-
-        add(warning, text(
-            "Приложение проверяет локальную сеть телефона и доступность сетевых портов шлюза. Эта проверка не является подтверждением протокола управления ZEISSLER.",
-            13f,
-            muted
-        ))
-
-        add(root, warning)
-
-        add(root, button(
-            if (wifiChecking) "ИДЁТ ПРОВЕРКА..."
-            else "НАЙТИ КОНТРОЛЛЕР",
-            blue,
-            {
-                startWifiCheck()
-            },
-            !wifiChecking
-        ))
-
-        add(root, section("ПАРАМЕТРЫ WI-FI"))
-
-        val network = panel()
-
-        add(network, text(
-            "Имя сети",
-            12f,
-            muted
-        ))
-        add(network, text(wifiName, 16f, white, true))
-
-        add(network, text(
-            "IP-адрес телефона",
-            12f,
-            muted
-        ))
-        add(network, text(phoneIp, 16f, white, true))
-
-        add(network, text(
-            "Шлюз Wi-Fi",
-            12f,
-            muted
-        ))
-        add(network, text(gatewayIp, 18f, blue, true))
-
-        add(root, network)
-
-        add(root, section("РЕЗУЛЬТАТ ПРОВЕРКИ"))
-
-        val result = panel()
-
-        add(result, text(
-            wifiResult,
-            16f,
-            if (wifiChecking) blue
-            else if (wifiChecked && portResults.values.any { it == "ОТКРЫТ" })
-                green
-            else orange,
-            true
-        ))
-
-        if (wifiChecking) {
-            add(result, text(
-                "Проверяем сетевые порты. Подождите...",
-                12f,
-                muted
-            ))
-        }
-
-        if (wifiChecked) {
-            listOf(80, 6668, 8080).forEach { port ->
-                add(result, text(
-                    "TCP $port: " +
-                        (portResults[port] ?: "НЕ ПРОВЕРЕН"),
-                    13f,
-                    if (portResults[port] == "ОТКРЫТ")
-                        green else orange,
-                    true
-                ))
+        add(
+            root,
+            actionButton("ПОДКЛЮЧЕНИЕ И API-КЛЮЧ", card) {
+                page = "connection"
+                render()
             }
+        )
 
-            add(result, text(
-                "Открытый порт показывает только доступность TCP-соединения. Назначение службы ещё не установлено.",
+        add(
+            root,
+            actionButton("ДИАГНОСТИКА", card) {
+                page = "diagnostics"
+                render()
+            }
+        )
+
+        add(
+            root,
+            makeText(
+                "Защита от протечки должна продолжать работать аппаратно, даже если телефон или интернет недоступны.",
                 11f,
                 muted
-            ))
+            )
+        )
+    }
+
+    private fun connectionScreen(root: LinearLayout) {
+        add(
+            root,
+            makeText("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true)
+        )
+
+        add(
+            root,
+            makeText(
+                "Адрес Worker уже настроен. Введите AQUASTOP_API_KEY, который вы создали в Cloudflare.",
+                13f,
+                muted
+            )
+        )
+
+        val box = panel()
+
+        add(box, makeText("Адрес сервера", 12f, muted))
+        add(box, makeText(serverUrl, 13f, white, true))
+        add(box, makeText("API-ключ приложения", 12f, muted))
+
+        val keyInput = EditText(this).apply {
+            setText(apiKey)
+            hint = "Вставьте AQUASTOP_API_KEY"
+            textSize = 14f
+            setTextColor(white)
+            setHintTextColor(muted)
+            setSingleLine(true)
+
+            inputType =
+                android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
-        add(root, result)
+        add(box, keyInput)
 
-        add(root, section("ОСНОВНОЕ ОБОРУДОВАНИЕ"))
+        add(
+            box,
+            actionButton("СОХРАНИТЬ КЛЮЧ", blue) {
+                val value = keyInput.text.toString().trim()
 
-        controllerInfo(
-            root,
-            "ZEISSLER ZSm.1300.02",
-            "ПРОТОКОЛ УПРАВЛЕНИЯ НЕ ПОДТВЕРЖДЁН",
-            "Локальное сетевое обнаружение проверяется. Реальные команды пока не отправляются."
+                if (value.isEmpty()) {
+                    lastMessage = "Введите API-ключ"
+                    render()
+                } else {
+                    apiKey = value
+
+                    prefs.edit()
+                        .putString("aquastop_api_key", apiKey)
+                        .apply()
+
+                    lastMessage = "API-ключ сохранён на этом устройстве"
+                    render()
+                }
+            }
         )
 
-        controllerInfo(
+        add(root, box)
+
+        add(
             root,
-            "Модуль радиодатчиков",
-            "НЕТ ДАННЫХ",
-            "Состояния трёх проводных и двух радиодатчиков пока не поступают в приложение."
+            makeText(
+                "Не отправляйте API-ключ в чат и не добавляйте его в исходный код приложения. В этой версии ключ сохраняется локально в настройках приложения.",
+                11f,
+                orange
+            )
         )
 
-        controllerInfo(
+        add(
             root,
-            "Модуль RS-485",
-            "ОБМЕН НЕ РЕАЛИЗОВАН",
-            "Для подключения необходим подтверждённый протокол обмена."
+            actionButton(
+                if (loading) "ПРОВЕРКА..." else "ПРОВЕРИТЬ TUYA CLOUD",
+                blue,
+                !loading
+            ) {
+                val value = keyInput.text.toString().trim()
+
+                if (value.isNotEmpty()) {
+                    apiKey = value
+
+                    prefs.edit()
+                        .putString("aquastop_api_key", apiKey)
+                        .apply()
+                }
+
+                refreshTuya()
+            }
         )
 
-        add(root, button(
-            "ВЕРНУТЬСЯ НА ГЛАВНУЮ",
-            blue,
-            {
+        add(
+            root,
+            actionButton("НА ГЛАВНУЮ", card) {
                 page = "home"
                 render()
             }
-        ))
-
-        navigation(root)
+        )
     }
-
-    // ЖУРНАЛ
-
-    private fun journalScreen(root: LinearLayout) {
-
-        add(root, text("ЖУРНАЛ СОБЫТИЙ", 23f, white, true))
-
-        if (events.isEmpty()) {
-            val box = panel()
-
-            add(box, text(
-                "Реальных событий пока нет.",
-                15f,
-                muted
-            ))
-
-            add(box, text(
-                "Журнал будет заполняться после подключения контроллера и получения подтверждённых событий.",
-                12f,
-                muted
-            ))
-
-            add(root, box)
-        }
-
-        events.forEach {
-            val box = panel()
-            add(box, text(it, 13f, white))
-            add(root, box)
-        }
-
-        add(root, button(
-            "ОЧИСТИТЬ ЖУРНАЛ",
-            red,
-            {
-                events.clear()
-                saveEvents()
-                render()
-            }
-        ))
-
-        navigation(root)
-    }
-
-    // НАСТРОЙКИ
-
-    private fun settingsScreen(root: LinearLayout) {
-
-        add(root, text("НАСТРОЙКИ", 23f, white, true))
-
-        sensors.forEach { sensor ->
-
-            val box = panel()
-
-            add(box, text(
-                "Название датчика №${sensor.number}",
-                13f,
-                muted
-            ))
-
-            val input = EditText(this).apply {
-                setText(sensor.name)
-                textSize = 14f
-                setTextColor(white)
-                setHintTextColor(muted)
-                setSingleLine(true)
-            }
-
-            add(box, input)
-
-            add(box, button(
-                "СОХРАНИТЬ НАЗВАНИЕ",
-                blue,
-                {
-                    val newName = input.text.toString().trim()
-
-                    if (newName.isNotEmpty()) {
-                        sensor.name = newName
-                        saveSettings()
-                        render()
-                    }
-                }
-            ))
-
-            add(root, box)
-        }
-
-        val thresholdBox = panel()
-
-        add(thresholdBox, text(
-            "Порог низкого заряда: $batteryThreshold%",
-            14f,
-            white
-        ))
-
-        add(thresholdBox, button(
-            "УМЕНЬШИТЬ ПОРОГ",
-            card,
-            {
-                batteryThreshold =
-                    (batteryThreshold - 5).coerceAtLeast(5)
-                saveSettings()
-                render()
-            }
-        ))
-
-        add(thresholdBox, button(
-            "УВЕЛИЧИТЬ ПОРОГ",
-            card,
-            {
-                batteryThreshold =
-                    (batteryThreshold + 5).coerceAtMost(50)
-                saveSettings()
-                render()
-            }
-        ))
-
-        add(root, thresholdBox)
-
-        val timeoutBox = panel()
-
-        add(timeoutBox, text(
-            "Тайм-аут радиодатчиков: $connectionTimeout мин.",
-            14f,
-            white
-        ))
-
-        add(timeoutBox, button(
-            "УМЕНЬШИТЬ",
-            card,
-            {
-                connectionTimeout =
-                    (connectionTimeout - 1).coerceAtLeast(1)
-                saveSettings()
-                render()
-            }
-        ))
-
-        add(timeoutBox, button(
-            "УВЕЛИЧИТЬ",
-            card,
-            {
-                connectionTimeout =
-                    (connectionTimeout + 1).coerceAtMost(60)
-                saveSettings()
-                render()
-            }
-        ))
-
-        add(root, timeoutBox)
-
-        add(root, text(
-            "Эти настройки сохраняются в приложении. Они не изменяют настройки самого контроллера.",
-            12f,
-            muted
-        ))
-
-        navigation(root)
-    }
-
-    // ДИАГНОСТИКА
 
     private fun diagnosticsScreen(root: LinearLayout) {
+        add(
+            root,
+            makeText("ДИАГНОСТИКА", 23f, white, true)
+        )
 
-        add(root, text("ДИАГНОСТИКА", 23f, white, true))
+        val box = panel()
 
-        add(root, text(
-            "Только отображение подтверждённых данных. Тестовые переключатели и имитация оборудования удалены.",
-            13f,
-            muted
-        ))
+        add(
+            box,
+            makeText("Сервер: $serverUrl", 12f, muted)
+        )
 
-        add(root, button(
-            "ПОДКЛЮЧЕНИЕ КОНТРОЛЛЕРА",
-            blue,
-            {
-                page = "controller"
+        add(
+            box,
+            makeText(
+                "Ключ сохранён: ${if (apiKey.isNotBlank()) "ДА" else "НЕТ"}",
+                13f,
+                white
+            )
+        )
+
+        add(
+            box,
+            makeText(
+                "Статус контроллера: ${
+                    controllerOnline?.let {
+                        if (it) "ONLINE" else "OFFLINE"
+                    } ?: "НЕИЗВЕСТНО"
+                }",
+                13f,
+                white
+            )
+        )
+
+        add(
+            box,
+            makeText(
+                "Функций в спецификации: $specificationFunctions",
+                13f,
+                white
+            )
+        )
+
+        add(
+            box,
+            makeText(
+                "DP water_sensor_state: $waterSensorState",
+                13f,
+                white
+            )
+        )
+
+        add(
+            box,
+            makeText("Ответ: $lastMessage", 12f, muted)
+        )
+
+        add(root, box)
+
+        add(
+            root,
+            actionButton("ПОВТОРИТЬ ПРОВЕРКУ", blue, !loading) {
+                refreshTuya()
+            }
+        )
+
+        add(
+            root,
+            actionButton("НА ГЛАВНУЮ", card) {
+                page = "home"
                 render()
             }
-        ))
+        )
+    }
 
-        val system = panel()
+    private fun refreshTuya() {
+        if (loading) return
 
-        add(system, text("Контроллер", 15f, white, true))
+        if (apiKey.isBlank()) {
+            lastMessage = "Сначала введите и сохраните API-ключ"
+            page = "connection"
+            render()
+            return
+        }
 
-        add(system, text(
-            if (controllerConnected) "ПОДКЛЮЧЁН"
-            else "НЕТ СВЯЗИ",
-            13f,
-            if (controllerConnected) green else orange,
-            true
-        ))
+        loading = true
+        lastMessage = "Запрашиваем данные у Tuya Cloud..."
+        render()
 
-        add(system, text(
-            "Доступность датчиков: " +
-                "${sensors.size - unavailableCount()} из ${sensors.size}",
-            13f,
-            muted
-        ))
+        networkExecutor.execute {
+            try {
+                val api = TuyaApi(serverUrl, apiKey)
+                val overview = api.getOverview()
+                val parsed = parseOverview(overview)
 
-        add(root, system)
+                mainHandler.post {
+                    controllerOnline = parsed.online
+                    deviceName = parsed.name
+                    deviceId = parsed.id
+                    waterSensorState = parsed.waterState
+                    specificationFunctions = parsed.functions
+                    lastMessage = parsed.message
 
-        sensors.forEach { sensor ->
+                    lastCheckTime =
+                        java.text.SimpleDateFormat(
+                            "dd.MM.yyyy HH:mm:ss",
+                            java.util.Locale.getDefault()
+                        ).format(java.util.Date())
 
-            val box = panel()
+                    loading = false
+                    render()
+                }
 
-            add(box, text(
-                "Датчик №${sensor.number}: ${sensor.name}",
-                14f,
-                white,
-                true
-            ))
+            } catch (e: Exception) {
 
-            add(box, text(
-                when (sensor.wet) {
-                    true -> "ПРОТЕЧКА ПОДТВЕРЖДЕНА"
-                    false -> "СУХО — ПОДТВЕРЖДЕНО"
-                    null -> "СОСТОЯНИЕ НЕИЗВЕСТНО"
-                },
-                12f,
-                when (sensor.wet) {
-                    true -> red
-                    false -> green
-                    null -> orange
-                },
-                true
-            ))
+                mainHandler.post {
+                    controllerOnline = null
 
-            add(box, text(
-                if (isSensorAvailable(sensor))
-                    "Связь подтверждена"
-                else
-                    "Связь не подтверждена",
-                12f,
-                if (isSensorAvailable(sensor)) green else orange
-            ))
+                    lastMessage =
+                        e.message ?: "Неизвестная ошибка подключения"
 
-            if (sensor.wireless) {
-                add(box, text(
-                    "Заряд: " +
-                        (sensor.battery?.let { "$it%" }
-                            ?: "НЕТ ДАННЫХ"),
-                    12f,
-                    muted
-                ))
+                    lastCheckTime =
+                        java.text.SimpleDateFormat(
+                            "dd.MM.yyyy HH:mm:ss",
+                            java.util.Locale.getDefault()
+                        ).format(java.util.Date())
+
+                    loading = false
+                    render()
+                }
             }
-
-            add(box, text(
-                "Последний сигнал: ${formatLastUpdate(sensor.lastUpdate)}",
-                11f,
-                muted
-            ))
-
-            add(root, box)
         }
-
-        navigation(root)
     }
 
-    // СОХРАНЕНИЕ НАСТРОЕК
+    private data class ParsedOverview(
+        val online: Boolean?,
+        val name: String,
+        val id: String,
+        val waterState: String,
+        val functions: Int,
+        val message: String
+    )
 
-    private fun saveSettings() {
-        val editor = prefs.edit()
+    private fun parseOverview(root: JSONObject): ParsedOverview {
+        val deviceResponse =
+            root.optJSONObject("device") ?: JSONObject()
 
-        editor.putInt("threshold", batteryThreshold)
-        editor.putInt("timeout", connectionTimeout)
+        val specResponse =
+            root.optJSONObject("specification") ?: JSONObject()
 
-        sensors.forEach { sensor ->
-            editor.putString(
-                "sensor_${sensor.number}_name",
-                sensor.name
+        val statusResponse =
+            root.optJSONObject("status") ?: JSONObject()
+
+        if (!deviceResponse.optBoolean("success", false)) {
+            throw Exception(
+                "Tuya не вернула данные устройства: " +
+                    deviceResponse.optString("msg", "ошибка device")
             )
         }
 
-        editor.apply()
-    }
-
-    private fun loadSettings() {
-
-        batteryThreshold = prefs.getInt("threshold", 20)
-        connectionTimeout = prefs.getInt("timeout", 5)
-
-        sensors.forEach { sensor ->
-
-            sensor.name = prefs.getString(
-                "sensor_${sensor.number}_name",
-                sensor.name
-            ) ?: sensor.name
-
-            sensor.wet = null
-            sensor.connected = null
-            sensor.battery = null
-            sensor.lastUpdate = null
-        }
-
-        coldOpen = null
-        hotOpen = null
-        alarm = null
-        controllerConnected = false
-        events.clear()
-    }
-
-    private fun saveEvents() {
-        prefs.edit()
-            .putString(
-                "real_events_v49",
-                events.joinToString("\n")
+        if (!statusResponse.optBoolean("success", false)) {
+            throw Exception(
+                "Tuya не вернула статус: " +
+                    statusResponse.optString("msg", "ошибка status")
             )
-            .apply()
-    }
-
-    private fun recordRealEvent(message: String) {
-        val time = SimpleDateFormat(
-            "dd.MM.yyyy HH:mm:ss",
-            Locale.getDefault()
-        ).format(Date())
-
-        events.add(0, "$time — $message")
-
-        while (events.size > 20) {
-            events.removeAt(events.lastIndex)
         }
 
-        saveEvents()
+        val device =
+            deviceResponse.optJSONObject("result") ?: JSONObject()
+
+        val deviceOnline = if (device.has("online")) {
+            device.optBoolean("online")
+        } else {
+            null
+        }
+
+        val specification =
+            specResponse.optJSONObject("result") ?: JSONObject()
+
+        val functionsArray =
+            specification.optJSONArray("functions") ?: JSONArray()
+
+        val statusArray =
+            statusResponse.optJSONArray("result") ?: JSONArray()
+
+        var state = "НЕИЗВЕСТНО"
+
+        for (i in 0 until statusArray.length()) {
+            val item = statusArray.optJSONObject(i) ?: continue
+
+            if (item.optString("code") == "water_sensor_state") {
+                state = when (item.optString("value").lowercase()) {
+                    "normal" -> "NORMAL"
+                    "alarm" -> "ALARM"
+                    else -> "НЕИЗВЕСТНО"
+                }
+            }
+        }
+
+        val message = if (deviceOnline == true) {
+            "Ответ получен. Устройство сообщает ONLINE."
+        } else if (deviceOnline == false) {
+            "Ответ получен, но устройство сообщает OFFLINE."
+        } else {
+            "Ответ Tuya получен; поле online отсутствует."
+        }
+
+        return ParsedOverview(
+            online = deviceOnline,
+            name = device.optString("name", "Имя не передано"),
+            id = device.optString("id", "ID не передан"),
+            waterState = state,
+            functions = functionsArray.length(),
+            message = message
+        )
     }
 }
