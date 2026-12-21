@@ -1,3 +1,4 @@
+
 package ru.aquastop.zeissler
 
 import org.json.JSONObject
@@ -66,6 +67,11 @@ class TuyaApi(
 
     fun getOverview(): JSONObject {
         return request("/api/overview")
+    }
+
+    // Получение списка подчинённых устройств Tuya
+    fun getSubDevices(): JSONObject {
+        return request("/api/sub-devices")
     }
 
     fun sendCommand(code: String, value: Any): JSONObject {
