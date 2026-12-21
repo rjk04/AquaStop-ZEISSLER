@@ -8,33 +8,76 @@ class TuyaApi(
     private val serverUrl: String,
     private val apiKey: String
 ) {
-    fun getOverview(): JSONObject {
-        val url = URL("$serverUrl/api/overview")
-        val connection = url.openConnection() as HttpURLConnection
+    private fun request(
+        path: String,
+        method: String = "GET",
+        body: String? = null
+    ): JSONObject {
+        val connection =
+            URL("$serverUrl$path").openConnection() as HttpURLConnection
 
         try {
-            connection.requestMethod = "GET"
+            connection.requestMethod = method
             connection.connectTimeout = 15000
-            connection.readTimeout = 15000
+            connection.readTimeout = 20000
+
             connection.setRequestProperty("X-API-Key", apiKey)
             connection.setRequestProperty("Accept", "application/json")
 
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty(
+                    "Content-Type",
+                    "application/json; charset=utf-8"
+                )
+
+                connection.outputStream.use {
+                    it.write(body.toByteArray(Charsets.UTF_8))
+                }
+            }
+
             val code = connection.responseCode
+
             val stream = if (code in 200..299) {
                 connection.inputStream
             } else {
                 connection.errorStream
             }
 
-            val response = stream.bufferedReader().use { it.readText() }
+            val response = stream
+                ?.bufferedReader()
+                ?.use { it.readText() } ?: "{}"
 
             if (code !in 200..299) {
                 throw Exception("Ошибка сервера $code: $response")
             }
 
-            return JSONObject(response)
+            val json = JSONObject(response)
+
+            if (json.has("error")) {
+                throw Exception(json.optString("error"))
+            }
+
+            return json
         } finally {
             connection.disconnect()
         }
+    }
+
+    fun getOverview(): JSONObject {
+        return request("/api/overview")
+    }
+
+    fun sendCommand(code: String, value: Any): JSONObject {
+        val body = JSONObject()
+            .put("code", code)
+            .put("value", value)
+            .toString()
+
+        return request(
+            "/api/command",
+            "POST",
+            body
+        )
     }
 }
