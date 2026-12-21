@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private var waterState = "НЕИЗВЕСТНО"
     private var message = "Сервер ещё не проверялся"
     private var lastCheck = "Нет проверки"
+    private var lastDataChange = "Изменения ещё не проверялись"
 
     private var functions = JSONArray()
     private var statusItems = JSONArray()
@@ -67,17 +68,8 @@ class MainActivity : Activity() {
 
     private var sensorNames = mutableListOf<String>()
 
-    private val autoRefreshInterval = 5000L
-
-    private val autoRefreshRunnable = object : Runnable {
-        override fun run() {
-            if (!isFinishing && !isDestroyed && apiKey.isNotBlank()) {
-                refreshTuya(includeSubDevices = false)
-            }
-
-            handler.postDelayed(this, autoRefreshInterval)
-        }
-    }
+    // Отпечаток последних полученных данных.
+    private var lastDataFingerprint = ""
 
     private data class SensorInfo(
         val name: String,
@@ -113,6 +105,9 @@ class MainActivity : Activity() {
         apiKey = prefs.getString("aquastop_api_key", "") ?: ""
         alarmLatched = prefs.getBoolean("alarm_latched", false)
 
+        lastDataFingerprint =
+            prefs.getString("last_data_fingerprint", "") ?: ""
+
         val saved = prefs.getString("custom_sensors", "[]") ?: "[]"
 
         try {
@@ -125,6 +120,7 @@ class MainActivity : Activity() {
 
         render()
 
+        // Первичная ручная загрузка при запуске приложения.
         if (apiKey.isNotBlank()) {
             refreshTuya(includeSubDevices = true)
         }
@@ -132,18 +128,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-
-        handler.removeCallbacks(autoRefreshRunnable)
-        handler.postDelayed(autoRefreshRunnable, autoRefreshInterval)
+        // Автоматический опрос отключён.
     }
 
     override fun onPause() {
-        handler.removeCallbacks(autoRefreshRunnable)
         super.onPause()
+        // Автоматический опрос отключён.
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -248,9 +241,11 @@ class MainActivity : Activity() {
 
         val swipe = SwipeRefreshLayout(this).apply {
             setColorSchemeColors(blue, green)
+
             setOnRefreshListener {
                 refreshTuya(includeSubDevices = true)
             }
+
             isRefreshing = loading
             addView(scroll)
         }
@@ -321,7 +316,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "ZEISSLER · TUYA CLOUD · VERSION 5.4",
+                "ZEISSLER · TUYA CLOUD · VERSION 5.5",
                 11f,
                 blue,
                 true
@@ -352,7 +347,8 @@ class MainActivity : Activity() {
 
         add(status, text(message, 12f, muted))
         add(status, text("Последняя проверка: $lastCheck", 11f, muted))
-        add(status, text("Автообновление: каждые 5 секунд", 11f, blue))
+        add(status, text("Последнее изменение данных: $lastDataChange", 11f, muted))
+        add(status, text("Автоматическое обновление: ВЫКЛЮЧЕНО", 11f, blue))
 
         add(root, status)
 
@@ -466,6 +462,7 @@ class MainActivity : Activity() {
                     alarmLatched
             ) {
                 alarmLatched = false
+
                 prefs.edit()
                     .putBoolean("alarm_latched", false)
                     .apply()
@@ -548,7 +545,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "Активность датчика отображается только при наличии распознанного индивидуального DP. Общие параметры не подтверждают состояние каждого датчика.",
+                "Индивидуальное состояние датчика отображается только при наличии соответствующего DP от контроллера.",
                 11f,
                 muted
             )
@@ -584,7 +581,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Автообновление приложения не заменяет аппаратную защиту.",
+                "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Ручное обновление приложения не заменяет аппаратную защиту.",
                 11f,
                 orange
             )
@@ -680,6 +677,8 @@ class MainActivity : Activity() {
 
         add(box, text("Общий water state: $waterState", 13f, white))
         add(box, text("Блокировка приложения: $alarmLatched", 13f, white))
+        add(box, text("Последняя проверка: $lastCheck", 11f, muted))
+        add(box, text("Последнее изменение: $lastDataChange", 11f, muted))
 
         add(
             box,
@@ -824,6 +823,31 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // Формируем отпечаток только из значимых данных.
+    // Время проверки и служебные поля в сравнение не входят.
+    private fun makeFingerprint(
+        device: JSONObject,
+        newFunctions: JSONArray,
+        newStatus: JSONArray,
+        newSubDevices: JSONArray
+    ): String {
+
+        val result = JSONObject()
+
+        result.put("device_id", device.optString("id"))
+        result.put("device_name", device.optString("name"))
+
+        if (device.has("online")) {
+            result.put("online", device.opt("online"))
+        }
+
+        result.put("functions", newFunctions)
+        result.put("status", newStatus)
+        result.put("sub_devices", newSubDevices)
+
+        return result.toString()
+    }
+
     private fun refreshTuya(includeSubDevices: Boolean = false) {
 
         if (loading) return
@@ -836,7 +860,7 @@ class MainActivity : Activity() {
         }
 
         loading = true
-        message = "Запрашиваем реальные данные Tuya Cloud..."
+        message = "Проверяем данные Tuya Cloud вручную..."
         render()
 
         executor.execute {
@@ -848,9 +872,6 @@ class MainActivity : Activity() {
 
                 val deviceResponse =
                     overview.optJSONObject("device") ?: JSONObject()
-
-                val specResponse =
-                    overview.optJSONObject("specification") ?: JSONObject()
 
                 val statusResponse =
                     overview.optJSONObject("status") ?: JSONObject()
@@ -876,11 +897,31 @@ class MainActivity : Activity() {
                 val device =
                     deviceResponse.optJSONObject("result") ?: JSONObject()
 
+                // Сначала берём спецификацию из overview.
+                var specResponse =
+                    overview.optJSONObject("specification")
+
+                // Если её нет или запрос неуспешен,
+                // отдельно обращаемся к /api/specification.
+                if (specResponse == null ||
+                    !specResponse.optBoolean("success", false)
+                ) {
+                    try {
+                        specResponse = api.getSpecification()
+                    } catch (_: Exception) {
+                        specResponse = null
+                    }
+                }
+
                 val spec =
-                    specResponse.optJSONObject("result") ?: JSONObject()
+                    if (specResponse?.optBoolean("success", false) == true) {
+                        specResponse.optJSONObject("result") ?: JSONObject()
+                    } else {
+                        JSONObject()
+                    }
 
                 val newFunctions =
-                    spec.optJSONArray("functions") ?: JSONArray()
+                    spec.optJSONArray("functions") ?: functions
 
                 val newStatus =
                     statusResponse.optJSONArray("result") ?: JSONArray()
@@ -934,15 +975,26 @@ class MainActivity : Activity() {
                     try {
                         val response = api.getSubDevices()
 
+                        if (!response.optBoolean("success", false)) {
+                            throw Exception(
+                                response.optString(
+                                    "msg",
+                                    "Ошибка получения подчинённых устройств"
+                                )
+                            )
+                        }
+
                         val result = response.opt("result")
 
                         newSubDevices = when (result) {
                             is JSONArray -> result
+
                             is JSONObject -> {
                                 result.optJSONArray("list")
                                     ?: result.optJSONArray("devices")
                                     ?: JSONArray()
                             }
+
                             else -> JSONArray()
                         }
 
@@ -955,19 +1007,57 @@ class MainActivity : Activity() {
                     }
                 }
 
+                val fingerprint = makeFingerprint(
+                    device,
+                    newFunctions,
+                    newStatus,
+                    newSubDevices
+                )
+
                 handler.post {
 
-                    controllerOnline = online
-                    deviceName = device.optString("name", "Имя не передано")
-                    deviceId = device.optString("id", "ID не передан")
+                    val changed =
+                        fingerprint != lastDataFingerprint
 
-                    waterState = state
-                    functions = newFunctions
-                    statusItems = newStatus
-                    pumpValue = pump
+                    if (changed) {
 
-                    subDevices = newSubDevices
-                    subDevicesMessage = newSubDevicesMessage
+                        controllerOnline = online
+
+                        deviceName =
+                            device.optString("name", "Имя не передано")
+
+                        deviceId =
+                            device.optString("id", "ID не передан")
+
+                        waterState = state
+                        functions = newFunctions
+                        statusItems = newStatus
+                        pumpValue = pump
+
+                        subDevices = newSubDevices
+                        subDevicesMessage = newSubDevicesMessage
+
+                        lastDataFingerprint = fingerprint
+
+                        prefs.edit()
+                            .putString(
+                                "last_data_fingerprint",
+                                fingerprint
+                            )
+                            .apply()
+
+                        lastDataChange = SimpleDateFormat(
+                            "dd.MM.yyyy HH:mm:ss",
+                            Locale.getDefault()
+                        ).format(Date())
+
+                        message =
+                            "Обнаружены изменения данных. Экран обновлён."
+
+                    } else {
+                        message =
+                            "Проверка завершена. Изменений данных нет."
+                    }
 
                     lastCheck = SimpleDateFormat(
                         "dd.MM.yyyy HH:mm:ss",
@@ -976,15 +1066,11 @@ class MainActivity : Activity() {
 
                     loading = false
 
-                    message = when (online) {
-                        true -> "Данные успешно получены от Tuya Cloud"
-                        false -> "Контроллер сообщает OFFLINE"
-                        null -> "Данные получены; поле online отсутствует"
-                    }
-
                     var shouldClose = false
 
+                    // Обработка тревоги по полученному состоянию.
                     if (state == "ALARM") {
+
                         alarmLatched = true
 
                         prefs.edit()
