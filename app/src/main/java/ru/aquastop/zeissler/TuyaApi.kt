@@ -73,6 +73,7 @@ class TuyaApi(
     fun getSubDevices(): JSONObject {
         return request("/api/sub-devices")
     }
+ fun getSpecification(): JSONObject = request("/api/specification")
 
     fun sendCommand(code: String, value: Any): JSONObject {
         val body = JSONObject()
