@@ -24,6 +24,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
+
     private val bg = Color.rgb(16, 28, 43)
     private val card = Color.rgb(29, 48, 69)
     private val muted = Color.rgb(159, 180, 201)
@@ -33,45 +34,96 @@ class MainActivity : Activity() {
     private val red = Color.rgb(239, 100, 80)
     private val white = Color.WHITE
 
-    private val serverUrl = "https://aquastop-tuya.rustamovjk04.workers.dev"
+    private val serverUrl =
+        "https://aquastop-tuya.rustamovjk04.workers.dev"
+
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
-    private val prefs by lazy { getSharedPreferences("aquastop_settings", MODE_PRIVATE) }
+
+    private val prefs by lazy {
+        getSharedPreferences("aquastop_settings", MODE_PRIVATE)
+    }
 
     private var page = "home"
     private var apiKey = ""
     private var loading = false
     private var controllerOnline: Boolean? = null
+
     private var deviceName = "Не получено"
     private var deviceId = "Не получено"
     private var waterState = "НЕИЗВЕСТНО"
     private var message = "Сервер ещё не проверялся"
     private var lastCheck = "Нет проверки"
+
     private var functions = JSONArray()
     private var statusItems = JSONArray()
+
     private var pumpValue: Boolean? = null
     private var alarmLatched = false
+
     private var sensorNames = mutableListOf<String>()
+
+    private data class SensorInfo(
+        val name: String,
+        val aliases: List<String>
+    )
+
+    private val knownSensors = listOf(
+        SensorInfo(
+            "Посудомоечная машина",
+            listOf("dishwasher", "dish_washer")
+        ),
+        SensorInfo(
+            "Под мойкой",
+            listOf("under_sink", "undersink", "sink_sensor")
+        ),
+        SensorInfo(
+            "Бойлер",
+            listOf("boiler", "water_heater")
+        ),
+        SensorInfo(
+            "Стиральная машина",
+            listOf("washing_machine", "washingmachine", "washer")
+        ),
+        SensorInfo(
+            "Ванна",
+            listOf("bathtub", "bath_tub", "bathroom")
+        )
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         apiKey = prefs.getString("aquastop_api_key", "") ?: ""
         alarmLatched = prefs.getBoolean("alarm_latched", false)
+
         val saved = prefs.getString("custom_sensors", "[]") ?: "[]"
+
         try {
-            val a = JSONArray(saved)
-            for (i in 0 until a.length()) sensorNames.add(a.optString(i))
-        } catch (_: Exception) { }
+            val array = JSONArray(saved)
+
+            for (i in 0 until array.length()) {
+                sensorNames.add(array.optString(i))
+            }
+        } catch (_: Exception) {
+        }
+
         render()
-        if (apiKey.isNotBlank()) refreshTuya()
+
+        if (apiKey.isNotBlank()) {
+            refreshTuya()
+        }
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int): Int {
+        return (v * resources.displayMetrics.density).toInt()
+    }
 
     private fun rounded(color: Int, radius: Int = 14) =
         GradientDrawable().apply {
@@ -88,7 +140,11 @@ class MainActivity : Activity() {
         text = value
         textSize = size
         setTextColor(color)
-        if (bold) setTypeface(null, Typeface.BOLD)
+
+        if (bold) {
+            setTypeface(null, Typeface.BOLD)
+        }
+
         setPadding(dp(2), dp(3), dp(2), dp(3))
     }
 
@@ -103,14 +159,19 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-    private fun add(parent: LinearLayout, view: View, weight: Float = 0f) {
-        val p = if (weight > 0f)
+    private fun add(
+        parent: LinearLayout,
+        view: View,
+        weight: Float = 0f
+    ) {
+        val params = if (weight > 0f) {
             LinearLayout.LayoutParams(0, -2, weight)
-        else
+        } else {
             LinearLayout.LayoutParams(-1, -2)
+        }
 
-        p.bottomMargin = dp(8)
-        parent.addView(view, p)
+        params.bottomMargin = dp(8)
+        parent.addView(view, params)
     }
 
     private fun panel() =
@@ -132,6 +193,7 @@ class MainActivity : Activity() {
         background = rounded(color, 10)
         isEnabled = enabled
         alpha = if (enabled) 1f else 0.4f
+
         setOnClickListener {
             if (enabled) action()
         }
@@ -159,9 +221,87 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
+    // Поиск индивидуального DP конкретного датчика.
+    // Общие параметры контроллера сюда не засчитываются.
+
+    private fun findSensorStatus(
+        sensor: SensorInfo
+    ): String {
+
+        val aliases = sensor.aliases.map {
+            it.lowercase(Locale.ROOT)
+        }
+
+        for (i in 0 until statusItems.length()) {
+            val item = statusItems.optJSONObject(i) ?: continue
+
+            val code = item.optString("code")
+                .lowercase(Locale.ROOT)
+
+            if (aliases.none { code.contains(it) }) {
+                continue
+            }
+
+            val value = item.opt("value")
+
+            if (value == null || value == JSONObject.NULL) {
+                continue
+            }
+
+            val normalized = value.toString()
+                .lowercase(Locale.ROOT)
+                .trim()
+
+            return when (normalized) {
+                "offline", "unavailable", "disconnected",
+                "inactive", "0" -> "INACTIVE"
+
+                "online", "connected", "active", "1",
+                "true" -> "ACTIVE"
+
+                "alarm", "wet", "leak", "leakage" -> "ALARM"
+
+                "normal", "dry", "no_leak", "false" -> "ACTIVE"
+
+                else -> "UNKNOWN"
+            }
+        }
+
+        return "NO_DATA"
+    }
+
+    private fun sensorStateText(state: String): String {
+        return when (state) {
+            "ACTIVE" -> "АКТИВЕН · СВЯЗЬ ЕСТЬ"
+            "INACTIVE" -> "НЕАКТИВЕН · НЕТ СВЯЗИ"
+            "ALARM" -> "ТРЕВОГА · ОБНАРУЖЕНА ВОДА"
+            "UNKNOWN" -> "НЕИЗВЕСТНО · НУЖНА ПРОВЕРКА"
+            else -> "НЕТ ДАННЫХ ОТ КОНТРОЛЛЕРА"
+        }
+    }
+
+    private fun sensorStateColor(state: String): Int {
+        return when (state) {
+            "ACTIVE" -> green
+            "INACTIVE" -> red
+            "ALARM" -> red
+            else -> orange
+        }
+    }
+
     private fun homeScreen(root: LinearLayout) {
+
         add(root, text("АКВАСТОП", 26f, white, true))
-        add(root, text("ZEISSLER · TUYA CLOUD · VERSION 5.2", 11f, blue, true))
+
+        add(
+            root,
+            text(
+                "ZEISSLER · TUYA CLOUD · VERSION 5.3",
+                11f,
+                blue,
+                true
+            )
+        )
 
         val status = panel()
 
@@ -171,19 +311,23 @@ class MainActivity : Activity() {
             null -> "СВЯЗЬ НЕ ПРОВЕРЕНА"
         }
 
-        add(status, text(
-            onlineText,
-            18f,
-            when (controllerOnline) {
-                true -> green
-                false -> red
-                null -> orange
-            },
-            true
-        ))
+        add(
+            status,
+            text(
+                onlineText,
+                18f,
+                when (controllerOnline) {
+                    true -> green
+                    false -> red
+                    null -> orange
+                },
+                true
+            )
+        )
 
         add(status, text(message, 12f, muted))
         add(status, text("Последняя проверка: $lastCheck", 11f, muted))
+
         add(root, status)
 
         section(root, "СОСТОЯНИЕ ЗАЩИТЫ")
@@ -191,23 +335,37 @@ class MainActivity : Activity() {
         val protection = panel()
         val alarm = waterState == "ALARM"
 
-        add(protection, text(
-            if (alarm) "ТРЕВОГА: ОБНАРУЖЕНА ПРОТЕЧКА"
-            else if (waterState == "NORMAL") "Общий датчик контроллера: НОРМА"
-            else "Состояние датчика неизвестно",
-            17f,
-            if (alarm) red else if (waterState == "NORMAL") green else orange,
-            true
-        ))
+        add(
+            protection,
+            text(
+                when {
+                    alarm -> "ТРЕВОГА: ОБНАРУЖЕНА ПРОТЕЧКА"
+                    waterState == "NORMAL" ->
+                        "Общий датчик контроллера: НОРМА"
+                    else -> "Состояние датчика неизвестно"
+                },
+                17f,
+                when {
+                    alarm -> red
+                    waterState == "NORMAL" -> green
+                    else -> orange
+                },
+                true
+            )
+        )
 
-        add(protection, text(
-            if (alarmLatched)
-                "БЛОКИРОВКА ОТКРЫТИЯ АКТИВНА. После тревоги требуется ручной сброс."
-            else
-                "Автоматическое открытие после высыхания не выполняется.",
-            12f,
-            muted
-        ))
+        add(
+            protection,
+            text(
+                if (alarmLatched) {
+                    "БЛОКИРОВКА ОТКРЫТИЯ АКТИВНА. После тревоги требуется ручной сброс."
+                } else {
+                    "Автоматическое открытие после высыхания приложением не выполняется."
+                },
+                12f,
+                muted
+            )
+        )
 
         add(root, protection)
 
@@ -215,28 +373,41 @@ class MainActivity : Activity() {
 
         val valves = panel()
 
-        add(valves, text("Общее управление: Tuya DP pump", 13f, white, true))
+        add(
+            valves,
+            text("Общее управление: Tuya DP pump", 13f, white, true)
+        )
 
-        add(valves, text(
-            when (pumpValue) {
-                true -> "Последнее значение pump: ON (не подтверждает положение клапанов)"
-                false -> "Последнее значение pump: OFF (не подтверждает положение клапанов)"
-                null -> "Значение pump пока неизвестно"
-            },
-            12f,
-            muted
-        ))
+        add(
+            valves,
+            text(
+                when (pumpValue) {
+                    true -> "Последнее значение pump: ON (не подтверждает положение клапанов)"
+                    false -> "Последнее значение pump: OFF (не подтверждает положение клапанов)"
+                    null -> "Значение pump пока неизвестно"
+                },
+                12f,
+                muted
+            )
+        )
 
-        add(valves, text(
-            "ХВС и ГВС управляются одновременно одной командой.",
-            12f,
-            muted
-        ))
+        add(
+            valves,
+            text(
+                "ХВС и ГВС управляются одновременно одной командой.",
+                12f,
+                muted
+            )
+        )
 
         val controls = row()
 
         controls.addView(
-            button("ЗАКРЫТЬ ОБА", red, controllerOnline == true && !loading) {
+            button(
+                "ЗАКРЫТЬ ОБА",
+                red,
+                controllerOnline == true && !loading
+            ) {
                 sendPump(false, automatic = false)
             },
             LinearLayout.LayoutParams(0, dp(50), 1f)
@@ -258,86 +429,168 @@ class MainActivity : Activity() {
 
         add(valves, controls)
 
-        add(valves, button(
-            "РУЧНОЙ СБРОС БЛОКИРОВКИ",
-            blue,
-            waterState == "NORMAL" &&
-                controllerOnline == true &&
-                !loading &&
-                alarmLatched
-        ) {
-            alarmLatched = false
-            prefs.edit().putBoolean("alarm_latched", false).apply()
-            message = "Блокировка снята вручную. Краны остаются закрытыми."
-            render()
-        })
+        add(
+            valves,
+            button(
+                "РУЧНОЙ СБРОС БЛОКИРОВКИ",
+                blue,
+                waterState == "NORMAL" &&
+                    controllerOnline == true &&
+                    !loading &&
+                    alarmLatched
+            ) {
+                alarmLatched = false
 
-        add(valves, text(
-            "Открытие доступно только при ONLINE, общем состоянии NORMAL и снятой вручную блокировке. Сброс сам по себе краны не открывает.",
-            11f,
-            orange
-        ))
+                prefs.edit()
+                    .putBoolean("alarm_latched", false)
+                    .apply()
+
+                message =
+                    "Блокировка приложения снята. Команда открытия не отправлялась."
+
+                render()
+            }
+        )
+
+        add(
+            valves,
+            text(
+                "Это сброс только блокировки приложения, а не аппаратный сброс контроллера. Сброс не открывает краны.",
+                11f,
+                orange
+            )
+        )
 
         add(root, valves)
 
-        section(root, "ДАТЧИКИ")
+        // Пять основных датчиков.
 
-        val known = listOf(
-            "Посудомоечная машина",
-            "Под мойкой",
-            "Бойлер",
-            "Стиральная машина",
-            "Ванна"
-        )
+        section(root, "ПЯТЬ ОСНОВНЫХ ДАТЧИКОВ")
 
-        (known + sensorNames).forEachIndexed { index, name ->
+        knownSensors.forEachIndexed { index, sensor ->
+
+            val state = findSensorStatus(sensor)
             val box = panel()
-            add(box, text("${index + 1}. $name", 14f, white, true))
-            add(box, text(
-                "Индивидуальный статус: не передан контроллером",
-                11f,
-                orange
-            ))
+
+            add(
+                box,
+                text(
+                    "${index + 1}. ${sensor.name}",
+                    15f,
+                    white,
+                    true
+                )
+            )
+
+            add(
+                box,
+                text(
+                    sensorStateText(state),
+                    12f,
+                    sensorStateColor(state),
+                    true
+                )
+            )
+
+            add(
+                box,
+                text(
+                    "Тип: ${if (index == 3 || index == 4) "радиодатчик" else "проводной датчик"}",
+                    11f,
+                    muted
+                )
+            )
+
             add(root, box)
         }
 
-        add(root, button("ДОБАВИТЬ ДАТЧИК", blue) {
-            addSensorDialog()
-        })
+        // Дополнительные карточки.
 
-        add(root, text(
-            "Карточки отражают список оборудования. Реальное индивидуальное состояние, связь и батарея появятся только если контроллер передаёт отдельные данные этого датчика.",
-            11f,
-            muted
-        ))
+        if (sensorNames.isNotEmpty()) {
 
-        add(root, button(
-            if (loading) "ОБНОВЛЕНИЕ..." else "ОБНОВИТЬ ДАННЫЕ TUYA",
-            blue,
-            !loading
-        ) {
-            refreshTuya()
-        })
+            section(root, "ДОПОЛНИТЕЛЬНЫЕ ДАТЧИКИ")
 
-        add(root, button("ПОДКЛЮЧЕНИЕ И API-КЛЮЧ", card) {
-            page = "connection"
-            render()
-        })
+            sensorNames.forEachIndexed { index, name ->
 
-        add(root, button("ДИАГНОСТИКА: DP И КОМАНДЫ", card) {
-            page = "diagnostics"
-            render()
-        })
+                val box = panel()
 
-        add(root, text(
-            "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Перед подключением водопровода обязательно проверьте работу клапанов.",
-            11f,
-            orange
-        ))
+                add(
+                    box,
+                    text("${index + 1}. $name", 14f, white, true)
+                )
+
+                add(
+                    box,
+                    text(
+                        "НЕТ ДАННЫХ ОТ КОНТРОЛЛЕРА",
+                        11f,
+                        orange
+                    )
+                )
+
+                add(root, box)
+            }
+        }
+
+        add(
+            root,
+            button("ДОБАВИТЬ ДАТЧИК", blue) {
+                addSensorDialog()
+            }
+        )
+
+        add(
+            root,
+            text(
+                "Активность датчика отображается только при наличии распознанного индивидуального DP. Общие параметры watersensor_state, low_battery_log и alarm_log не подтверждают состояние каждого датчика.",
+                11f,
+                muted
+            )
+        )
+
+        add(
+            root,
+            button(
+                if (loading) "ОБНОВЛЕНИЕ..." else "ОБНОВИТЬ ДАННЫЕ TUYA",
+                blue,
+                !loading
+            ) {
+                refreshTuya()
+            }
+        )
+
+        add(
+            root,
+            button("ПОДКЛЮЧЕНИЕ И API-КЛЮЧ", card) {
+                page = "connection"
+                render()
+            }
+        )
+
+        add(
+            root,
+            button("ДИАГНОСТИКА: DP И КОМАНДЫ", card) {
+                page = "diagnostics"
+                render()
+            }
+        )
+
+        add(
+            root,
+            text(
+                "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Перед подключением водопровода обязательно проверьте работу клапанов.",
+                11f,
+                orange
+            )
+        )
     }
 
     private fun connectionScreen(root: LinearLayout) {
-        add(root, text("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true))
+
+        add(
+            root,
+            text("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true)
+        )
 
         val box = panel()
 
@@ -351,95 +604,145 @@ class MainActivity : Activity() {
             setTextColor(white)
             setHintTextColor(muted)
             setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_VARIATION_PASSWORD
+
+            inputType =
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
         add(box, input)
 
-        add(box, button("СОХРАНИТЬ КЛЮЧ", blue) {
-            val value = input.text.toString().trim()
+        add(
+            box,
+            button("СОХРАНИТЬ КЛЮЧ", blue) {
 
-            if (value.isBlank()) {
-                message = "Введите API-ключ"
-            } else {
-                apiKey = value
-                prefs.edit().putString("aquastop_api_key", apiKey).apply()
-                message = "Ключ сохранён на устройстве"
+                val value = input.text.toString().trim()
+
+                if (value.isBlank()) {
+                    message = "Введите API-ключ"
+                } else {
+                    apiKey = value
+
+                    prefs.edit()
+                        .putString("aquastop_api_key", apiKey)
+                        .apply()
+
+                    message = "Ключ сохранён на устройстве"
+                }
+
+                render()
             }
-
-            render()
-        })
+        )
 
         add(root, box)
 
-        add(root, button("ПРОВЕРИТЬ TUYA", blue, !loading) {
-            val value = input.text.toString().trim()
+        add(
+            root,
+            button("ПРОВЕРИТЬ TUYA", blue, !loading) {
 
-            if (value.isNotBlank()) {
-                apiKey = value
-                prefs.edit().putString("aquastop_api_key", apiKey).apply()
+                val value = input.text.toString().trim()
+
+                if (value.isNotBlank()) {
+                    apiKey = value
+
+                    prefs.edit()
+                        .putString("aquastop_api_key", apiKey)
+                        .apply()
+                }
+
+                refreshTuya()
             }
+        )
 
-            refreshTuya()
-        })
-
-        add(root, button("НА ГЛАВНУЮ", card) {
-            page = "home"
-            render()
-        })
+        add(
+            root,
+            button("НА ГЛАВНУЮ", card) {
+                page = "home"
+                render()
+            }
+        )
     }
 
     private fun diagnosticsScreen(root: LinearLayout) {
+
         add(root, text("ДИАГНОСТИКА TUYA", 22f, white, true))
 
         val box = panel()
 
         add(box, text("Устройство: $deviceName", 13f, white))
         add(box, text("ID: $deviceId", 11f, muted))
-        add(box, text("ONLINE: ${controllerOnline ?: "неизвестно"}", 13f, white))
+
+        add(
+            box,
+            text("ONLINE: ${controllerOnline ?: "неизвестно"}", 13f, white)
+        )
+
         add(box, text("Общий water state: $waterState", 13f, white))
-        add(box, text("Блокировка тревоги: $alarmLatched", 13f, white))
-        add(box, text("DP status, полученные от Tuya:", 14f, blue, true))
+        add(box, text("Блокировка приложения: $alarmLatched", 13f, white))
+
+        add(
+            box,
+            text("DP status, полученные от Tuya:", 14f, blue, true)
+        )
 
         for (i in 0 until statusItems.length()) {
+
             val item = statusItems.optJSONObject(i) ?: continue
-            add(box, text(
-                "${item.optString("code")}: ${item.opt("value")}",
-                12f,
-                muted
-            ))
+
+            add(
+                box,
+                text(
+                    "${item.optString("code")}: ${item.opt("value")}",
+                    12f,
+                    muted
+                )
+            )
         }
 
-        add(box, text(
-            "Доступные команды из specification.functions:",
-            14f,
-            blue,
-            true
-        ))
+        add(
+            box,
+            text(
+                "Доступные команды из specification.functions:",
+                14f,
+                blue,
+                true
+            )
+        )
 
         for (i in 0 until functions.length()) {
+
             val item = functions.optJSONObject(i) ?: continue
-            add(box, text(
-                "${item.optString("code")} (${item.optString("type")}) ${item.optString("values")}",
-                11f,
-                muted
-            ))
+
+            add(
+                box,
+                text(
+                    "${item.optString("code")} (${item.optString("type")}) ${item.optString("values")}",
+                    11f,
+                    muted
+                )
+            )
         }
 
         add(root, box)
 
-        add(root, button("ОБНОВИТЬ", blue, !loading) {
-            refreshTuya()
-        })
+        add(
+            root,
+            button("ОБНОВИТЬ", blue, !loading) {
+                refreshTuya()
+            }
+        )
 
-        add(root, button("НА ГЛАВНУЮ", card) {
-            page = "home"
-            render()
-        })
+        add(
+            root,
+            button("НА ГЛАВНУЮ", card) {
+                page = "home"
+                render()
+            }
+        )
     }
 
     private fun addSensorDialog() {
+
         val input = EditText(this).apply {
             hint = "Например: датчик в котельной"
             inputType = InputType.TYPE_CLASS_TEXT
@@ -449,13 +752,17 @@ class MainActivity : Activity() {
             .setTitle("Добавить карточку датчика")
             .setView(input)
             .setPositiveButton("Добавить") { _, _ ->
+
                 val name = input.text.toString().trim()
 
                 if (name.isNotBlank()) {
+
                     sensorNames.add(name)
 
                     val array = JSONArray()
-                    sensorNames.forEach { array.put(it) }
+                    sensorNames.forEach {
+                        array.put(it)
+                    }
 
                     prefs.edit()
                         .putString("custom_sensors", array.toString())
@@ -469,55 +776,96 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTuya() {
+
         if (loading) return
 
         if (apiKey.isBlank()) {
+
             message = "Сначала введите и сохраните API-ключ"
             page = "connection"
             render()
+
             return
         }
 
         loading = true
         message = "Запрашиваем реальные данные Tuya Cloud..."
+
         render()
 
         executor.execute {
-            try {
-                val overview = TuyaApi(serverUrl, apiKey).getOverview()
 
-                val deviceResponse = overview.optJSONObject("device") ?: JSONObject()
-                val specResponse = overview.optJSONObject("specification") ?: JSONObject()
-                val statusResponse = overview.optJSONObject("status") ?: JSONObject()
+            try {
+
+                val overview =
+                    TuyaApi(serverUrl, apiKey).getOverview()
+
+                val deviceResponse =
+                    overview.optJSONObject("device") ?: JSONObject()
+
+                val specResponse =
+                    overview.optJSONObject("specification") ?: JSONObject()
+
+                val statusResponse =
+                    overview.optJSONObject("status") ?: JSONObject()
 
                 if (!deviceResponse.optBoolean("success", false)) {
-                    throw Exception(deviceResponse.optString("msg", "Ошибка получения устройства"))
+                    throw Exception(
+                        deviceResponse.optString(
+                            "msg",
+                            "Ошибка получения устройства"
+                        )
+                    )
                 }
 
                 if (!statusResponse.optBoolean("success", false)) {
-                    throw Exception(statusResponse.optString("msg", "Ошибка получения статуса"))
+                    throw Exception(
+                        statusResponse.optString(
+                            "msg",
+                            "Ошибка получения статуса"
+                        )
+                    )
                 }
 
-                val device = deviceResponse.optJSONObject("result") ?: JSONObject()
-                val spec = specResponse.optJSONObject("result") ?: JSONObject()
+                val device =
+                    deviceResponse.optJSONObject("result") ?: JSONObject()
 
-                val newFunctions = spec.optJSONArray("functions") ?: JSONArray()
-                val newStatus = statusResponse.optJSONArray("result") ?: JSONArray()
+                val spec =
+                    specResponse.optJSONObject("result") ?: JSONObject()
+
+                val newFunctions =
+                    spec.optJSONArray("functions") ?: JSONArray()
+
+                val newStatus =
+                    statusResponse.optJSONArray("result") ?: JSONArray()
 
                 val online: Boolean? =
-                    if (device.has("online")) device.optBoolean("online") else null
+                    if (device.has("online")) {
+                        device.optBoolean("online")
+                    } else {
+                        null
+                    }
 
                 var state = "НЕИЗВЕСТНО"
                 var pump: Boolean? = null
 
                 for (i in 0 until newStatus.length()) {
+
                     val item = newStatus.optJSONObject(i) ?: continue
 
-                    when (item.optString("code").lowercase(Locale.ROOT)) {
+                    when (
+                        item.optString("code")
+                            .lowercase(Locale.ROOT)
+                    ) {
+
                         "water_sensor_state",
                         "watersensor_state",
                         "water_sensor_status" -> {
-                            state = when (item.optString("value").lowercase(Locale.ROOT)) {
+
+                            state = when (
+                                item.optString("value")
+                                    .lowercase(Locale.ROOT)
+                            ) {
                                 "normal" -> "NORMAL"
                                 "alarm" -> "ALARM"
                                 else -> "НЕИЗВЕСТНО"
@@ -525,19 +873,28 @@ class MainActivity : Activity() {
                         }
 
                         "pump" -> {
+
                             pump = when (val value = item.opt("value")) {
                                 is Boolean -> value
-                                else -> value.toString().equals("true", true) ||
-                                    value.toString() == "1"
+
+                                else ->
+                                    value.toString().equals("true", true) ||
+                                        value.toString() == "1"
                             }
                         }
                     }
                 }
 
                 handler.post {
+
                     controllerOnline = online
-                    deviceName = device.optString("name", "Имя не передано")
-                    deviceId = device.optString("id", "ID не передан")
+
+                    deviceName =
+                        device.optString("name", "Имя не передано")
+
+                    deviceId =
+                        device.optString("id", "ID не передан")
+
                     waterState = state
                     functions = newFunctions
                     statusItems = newStatus
@@ -557,19 +914,31 @@ class MainActivity : Activity() {
                     }
 
                     if (state == "ALARM") {
+
                         alarmLatched = true
-                        prefs.edit().putBoolean("alarm_latched", true).apply()
+
+                        prefs.edit()
+                            .putBoolean("alarm_latched", true)
+                            .apply()
+
                         render()
+
                         sendPump(false, automatic = true)
+
                     } else {
                         render()
                     }
                 }
+
             } catch (e: Exception) {
+
                 handler.post {
+
                     controllerOnline = null
                     loading = false
-                    message = e.message ?: "Ошибка подключения"
+
+                    message =
+                        e.message ?: "Ошибка подключения"
 
                     lastCheck = SimpleDateFormat(
                         "dd.MM.yyyy HH:mm:ss",
@@ -582,66 +951,100 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun sendPump(open: Boolean, automatic: Boolean) {
+    private fun sendPump(
+        open: Boolean,
+        automatic: Boolean
+    ) {
+
         if (loading) return
 
         if (controllerOnline != true) {
+
             message = "Команда запрещена: контроллер не в сети"
             render()
+
             return
         }
 
         if (open && (waterState != "NORMAL" || alarmLatched)) {
-            message = "Открытие запрещено: тревога не сброшена или состояние датчика неизвестно"
+
+            message =
+                "Открытие запрещено: тревога не сброшена или состояние датчика неизвестно"
+
             render()
+
             return
         }
 
-        val pumpExists = (0 until functions.length()).any { i ->
-            functions.optJSONObject(i)?.optString("code") == "pump"
-        }
+        val pumpExists =
+            (0 until functions.length()).any { i ->
+                functions.optJSONObject(i)
+                    ?.optString("code") == "pump"
+            }
 
         if (!pumpExists) {
-            message = "Команда pump отсутствует в specification.functions. Команда не отправлена."
+
+            message =
+                "Команда pump отсутствует в specification.functions. Команда не отправлена."
+
             render()
+
             return
         }
 
         loading = true
 
-        message = if (automatic) {
-            "АВТОМАТИЧЕСКОЕ ЗАКРЫТИЕ ОБОИХ КРАНОВ..."
-        } else if (open) {
-            "Отправляем команду ОТКРЫТЬ ОБА КРАНА..."
-        } else {
-            "Отправляем команду ЗАКРЫТЬ ОБА КРАНА..."
+        message = when {
+            automatic ->
+                "АВТОМАТИЧЕСКОЕ ЗАКРЫТИЕ ОБОИХ КРАНОВ..."
+
+            open ->
+                "Отправляем команду ОТКРЫТЬ ОБА КРАНА..."
+
+            else ->
+                "Отправляем команду ЗАКРЫТЬ ОБА КРАНА..."
         }
 
         render()
 
         executor.execute {
+
             try {
-                val result = TuyaApi(serverUrl, apiKey).sendCommand("pump", open)
+
+                val result =
+                    TuyaApi(serverUrl, apiKey)
+                        .sendCommand("pump", open)
 
                 handler.post {
+
                     loading = false
                     pumpValue = open
 
-                    message = if (result.optBoolean("success", false)) {
-                        if (open)
-                            "Tuya приняла команду открыть оба крана. Физическое положение клапанов отдельно не подтверждено."
-                        else
-                            "Tuya приняла команду закрыть оба крана. Физическое положение клапанов отдельно не подтверждено."
-                    } else {
-                        "Ответ сервера получен; проверьте журнал Tuya."
-                    }
+                    message =
+                        if (result.optBoolean("success", false)) {
+
+                            if (open) {
+                                "Tuya приняла команду открыть оба крана. Физическое положение клапанов отдельно не подтверждено."
+                            } else {
+                                "Tuya приняла команду закрыть оба крана. Физическое положение клапанов отдельно не подтверждено."
+                            }
+
+                        } else {
+                            "Ответ сервера получен; проверьте журнал Tuya."
+                        }
 
                     render()
                 }
+
             } catch (e: Exception) {
+
                 handler.post {
+
                     loading = false
-                    message = "Ошибка команды: ${e.message ?: "неизвестная ошибка"}"
+
+                    message =
+                        "Ошибка команды: ${e.message ?: "неизвестная ошибка"}"
+
                     render()
                 }
             }
