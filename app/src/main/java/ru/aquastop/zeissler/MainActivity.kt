@@ -16,6 +16,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -57,11 +58,26 @@ class MainActivity : Activity() {
 
     private var functions = JSONArray()
     private var statusItems = JSONArray()
+    private var subDevices = JSONArray()
+    private var subDevicesMessage = "Список ещё не запрашивался"
 
     private var pumpValue: Boolean? = null
     private var alarmLatched = false
+    private var alarmCloseSent = false
 
     private var sensorNames = mutableListOf<String>()
+
+    private val autoRefreshInterval = 5000L
+
+    private val autoRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed && apiKey.isNotBlank()) {
+                refreshTuya(includeSubDevices = false)
+            }
+
+            handler.postDelayed(this, autoRefreshInterval)
+        }
+    }
 
     private data class SensorInfo(
         val name: String,
@@ -101,7 +117,6 @@ class MainActivity : Activity() {
 
         try {
             val array = JSONArray(saved)
-
             for (i in 0 until array.length()) {
                 sensorNames.add(array.optString(i))
             }
@@ -111,8 +126,20 @@ class MainActivity : Activity() {
         render()
 
         if (apiKey.isNotBlank()) {
-            refreshTuya()
+            refreshTuya(includeSubDevices = true)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        handler.removeCallbacks(autoRefreshRunnable)
+        handler.postDelayed(autoRefreshRunnable, autoRefreshInterval)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(autoRefreshRunnable)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -210,6 +237,7 @@ class MainActivity : Activity() {
         }
 
         val scroll = ScrollView(this)
+        scroll.isFillViewport = true
         scroll.addView(root)
 
         when (page) {
@@ -218,16 +246,19 @@ class MainActivity : Activity() {
             else -> homeScreen(root)
         }
 
-        setContentView(scroll)
+        val swipe = SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(blue, green)
+            setOnRefreshListener {
+                refreshTuya(includeSubDevices = true)
+            }
+            isRefreshing = loading
+            addView(scroll)
+        }
+
+        setContentView(swipe)
     }
 
-    // Поиск индивидуального DP конкретного датчика.
-    // Общие параметры контроллера сюда не засчитываются.
-
-    private fun findSensorStatus(
-        sensor: SensorInfo
-    ): String {
-
+    private fun findSensorStatus(sensor: SensorInfo): String {
         val aliases = sensor.aliases.map {
             it.lowercase(Locale.ROOT)
         }
@@ -238,15 +269,10 @@ class MainActivity : Activity() {
             val code = item.optString("code")
                 .lowercase(Locale.ROOT)
 
-            if (aliases.none { code.contains(it) }) {
-                continue
-            }
+            if (aliases.none { code.contains(it) }) continue
 
-            val value = item.opt("value")
-
-            if (value == null || value == JSONObject.NULL) {
-                continue
-            }
+            val value = item.opt("value") ?: continue
+            if (value == JSONObject.NULL) continue
 
             val normalized = value.toString()
                 .lowercase(Locale.ROOT)
@@ -283,8 +309,7 @@ class MainActivity : Activity() {
     private fun sensorStateColor(state: String): Int {
         return when (state) {
             "ACTIVE" -> green
-            "INACTIVE" -> red
-            "ALARM" -> red
+            "INACTIVE", "ALARM" -> red
             else -> orange
         }
     }
@@ -296,7 +321,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "ZEISSLER · TUYA CLOUD · VERSION 5.3",
+                "ZEISSLER · TUYA CLOUD · VERSION 5.4",
                 11f,
                 blue,
                 true
@@ -327,6 +352,7 @@ class MainActivity : Activity() {
 
         add(status, text(message, 12f, muted))
         add(status, text("Последняя проверка: $lastCheck", 11f, muted))
+        add(status, text("Автообновление: каждые 5 секунд", 11f, blue))
 
         add(root, status)
 
@@ -440,7 +466,6 @@ class MainActivity : Activity() {
                     alarmLatched
             ) {
                 alarmLatched = false
-
                 prefs.edit()
                     .putBoolean("alarm_latched", false)
                     .apply()
@@ -463,8 +488,6 @@ class MainActivity : Activity() {
 
         add(root, valves)
 
-        // Пять основных датчиков.
-
         section(root, "ПЯТЬ ОСНОВНЫХ ДАТЧИКОВ")
 
         knownSensors.forEachIndexed { index, sensor ->
@@ -474,12 +497,7 @@ class MainActivity : Activity() {
 
             add(
                 box,
-                text(
-                    "${index + 1}. ${sensor.name}",
-                    15f,
-                    white,
-                    true
-                )
+                text("${index + 1}. ${sensor.name}", 15f, white, true)
             )
 
             add(
@@ -504,28 +522,16 @@ class MainActivity : Activity() {
             add(root, box)
         }
 
-        // Дополнительные карточки.
-
         if (sensorNames.isNotEmpty()) {
-
             section(root, "ДОПОЛНИТЕЛЬНЫЕ ДАТЧИКИ")
 
             sensorNames.forEachIndexed { index, name ->
-
                 val box = panel()
 
+                add(box, text("${index + 1}. $name", 14f, white, true))
                 add(
                     box,
-                    text("${index + 1}. $name", 14f, white, true)
-                )
-
-                add(
-                    box,
-                    text(
-                        "НЕТ ДАННЫХ ОТ КОНТРОЛЛЕРА",
-                        11f,
-                        orange
-                    )
+                    text("НЕТ ДАННЫХ ОТ КОНТРОЛЛЕРА", 11f, orange)
                 )
 
                 add(root, box)
@@ -542,7 +548,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "Активность датчика отображается только при наличии распознанного индивидуального DP. Общие параметры watersensor_state, low_battery_log и alarm_log не подтверждают состояние каждого датчика.",
+                "Активность датчика отображается только при наличии распознанного индивидуального DP. Общие параметры не подтверждают состояние каждого датчика.",
                 11f,
                 muted
             )
@@ -555,7 +561,7 @@ class MainActivity : Activity() {
                 blue,
                 !loading
             ) {
-                refreshTuya()
+                refreshTuya(includeSubDevices = true)
             }
         )
 
@@ -578,7 +584,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Перед подключением водопровода обязательно проверьте работу клапанов.",
+                "Аппаратная защита контроллера должна работать независимо от телефона, приложения и интернета. Автообновление приложения не заменяет аппаратную защиту.",
                 11f,
                 orange
             )
@@ -587,10 +593,7 @@ class MainActivity : Activity() {
 
     private fun connectionScreen(root: LinearLayout) {
 
-        add(
-            root,
-            text("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true)
-        )
+        add(root, text("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true))
 
         val box = panel()
 
@@ -615,7 +618,6 @@ class MainActivity : Activity() {
         add(
             box,
             button("СОХРАНИТЬ КЛЮЧ", blue) {
-
                 val value = input.text.toString().trim()
 
                 if (value.isBlank()) {
@@ -639,7 +641,6 @@ class MainActivity : Activity() {
         add(
             root,
             button("ПРОВЕРИТЬ TUYA", blue, !loading) {
-
                 val value = input.text.toString().trim()
 
                 if (value.isNotBlank()) {
@@ -650,7 +651,7 @@ class MainActivity : Activity() {
                         .apply()
                 }
 
-                refreshTuya()
+                refreshTuya(includeSubDevices = true)
             }
         )
 
@@ -686,7 +687,6 @@ class MainActivity : Activity() {
         )
 
         for (i in 0 until statusItems.length()) {
-
             val item = statusItems.optJSONObject(i) ?: continue
 
             add(
@@ -710,7 +710,6 @@ class MainActivity : Activity() {
         )
 
         for (i in 0 until functions.length()) {
-
             val item = functions.optJSONObject(i) ?: continue
 
             add(
@@ -723,12 +722,63 @@ class MainActivity : Activity() {
             )
         }
 
+        add(
+            box,
+            text("ПОДЧИНЁННЫЕ УСТРОЙСТВА TUYA", 14f, blue, true)
+        )
+
+        add(
+            box,
+            text(subDevicesMessage, 12f, orange)
+        )
+
+        if (subDevices.length() == 0) {
+            add(
+                box,
+                text(
+                    "Список пуст или устройства не переданы API.",
+                    11f,
+                    muted
+                )
+            )
+        }
+
+        for (i in 0 until subDevices.length()) {
+            val item = subDevices.optJSONObject(i) ?: continue
+
+            val name = item.optString(
+                "name",
+                item.optString("id", "Без названия")
+            )
+
+            val online = item.optBoolean("online", false)
+
+            add(
+                box,
+                text(
+                    name + if (online) " · ONLINE" else " · OFFLINE",
+                    12f,
+                    if (online) green else red,
+                    true
+                )
+            )
+
+            add(
+                box,
+                text(
+                    "ID: ${item.optString("id", "не передан")}",
+                    10f,
+                    muted
+                )
+            )
+        }
+
         add(root, box)
 
         add(
             root,
             button("ОБНОВИТЬ", blue, !loading) {
-                refreshTuya()
+                refreshTuya(includeSubDevices = true)
             }
         )
 
@@ -756,7 +806,6 @@ class MainActivity : Activity() {
                 val name = input.text.toString().trim()
 
                 if (name.isNotBlank()) {
-
                     sensorNames.add(name)
 
                     val array = JSONArray()
@@ -775,30 +824,27 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun refreshTuya() {
+    private fun refreshTuya(includeSubDevices: Boolean = false) {
 
         if (loading) return
 
         if (apiKey.isBlank()) {
-
             message = "Сначала введите и сохраните API-ключ"
             page = "connection"
             render()
-
             return
         }
 
         loading = true
         message = "Запрашиваем реальные данные Tuya Cloud..."
-
         render()
 
         executor.execute {
 
             try {
 
-                val overview =
-                    TuyaApi(serverUrl, apiKey).getOverview()
+                val api = TuyaApi(serverUrl, apiKey)
+                val overview = api.getOverview()
 
                 val deviceResponse =
                     overview.optJSONObject("device") ?: JSONObject()
@@ -850,14 +896,12 @@ class MainActivity : Activity() {
                 var pump: Boolean? = null
 
                 for (i in 0 until newStatus.length()) {
-
                     val item = newStatus.optJSONObject(i) ?: continue
 
                     when (
                         item.optString("code")
                             .lowercase(Locale.ROOT)
                     ) {
-
                         "water_sensor_state",
                         "watersensor_state",
                         "water_sensor_status" -> {
@@ -873,10 +917,8 @@ class MainActivity : Activity() {
                         }
 
                         "pump" -> {
-
                             pump = when (val value = item.opt("value")) {
                                 is Boolean -> value
-
                                 else ->
                                     value.toString().equals("true", true) ||
                                         value.toString() == "1"
@@ -885,20 +927,47 @@ class MainActivity : Activity() {
                     }
                 }
 
+                var newSubDevices = subDevices
+                var newSubDevicesMessage = subDevicesMessage
+
+                if (includeSubDevices) {
+                    try {
+                        val response = api.getSubDevices()
+
+                        val result = response.opt("result")
+
+                        newSubDevices = when (result) {
+                            is JSONArray -> result
+                            is JSONObject -> {
+                                result.optJSONArray("list")
+                                    ?: result.optJSONArray("devices")
+                                    ?: JSONArray()
+                            }
+                            else -> JSONArray()
+                        }
+
+                        newSubDevicesMessage =
+                            "Список получен от Tuya Cloud"
+
+                    } catch (e: Exception) {
+                        newSubDevicesMessage =
+                            "Не удалось получить список: ${e.message ?: "ошибка API"}"
+                    }
+                }
+
                 handler.post {
 
                     controllerOnline = online
-
-                    deviceName =
-                        device.optString("name", "Имя не передано")
-
-                    deviceId =
-                        device.optString("id", "ID не передан")
+                    deviceName = device.optString("name", "Имя не передано")
+                    deviceId = device.optString("id", "ID не передан")
 
                     waterState = state
                     functions = newFunctions
                     statusItems = newStatus
                     pumpValue = pump
+
+                    subDevices = newSubDevices
+                    subDevicesMessage = newSubDevicesMessage
 
                     lastCheck = SimpleDateFormat(
                         "dd.MM.yyyy HH:mm:ss",
@@ -913,32 +982,38 @@ class MainActivity : Activity() {
                         null -> "Данные получены; поле online отсутствует"
                     }
 
-                    if (state == "ALARM") {
+                    var shouldClose = false
 
+                    if (state == "ALARM") {
                         alarmLatched = true
 
                         prefs.edit()
                             .putBoolean("alarm_latched", true)
                             .apply()
 
-                        render()
+                        if (!alarmCloseSent) {
+                            alarmCloseSent = true
+                            shouldClose = true
+                        }
 
+                    } else if (state == "NORMAL") {
+                        alarmCloseSent = false
+                    }
+
+                    render()
+
+                    if (shouldClose) {
                         sendPump(false, automatic = true)
-
-                    } else {
-                        render()
                     }
                 }
 
             } catch (e: Exception) {
 
                 handler.post {
-
                     controllerOnline = null
                     loading = false
 
-                    message =
-                        e.message ?: "Ошибка подключения"
+                    message = e.message ?: "Ошибка подключения"
 
                     lastCheck = SimpleDateFormat(
                         "dd.MM.yyyy HH:mm:ss",
@@ -959,20 +1034,15 @@ class MainActivity : Activity() {
         if (loading) return
 
         if (controllerOnline != true) {
-
             message = "Команда запрещена: контроллер не в сети"
             render()
-
             return
         }
 
         if (open && (waterState != "NORMAL" || alarmLatched)) {
-
             message =
                 "Открытие запрещено: тревога не сброшена или состояние датчика неизвестно"
-
             render()
-
             return
         }
 
@@ -983,12 +1053,9 @@ class MainActivity : Activity() {
             }
 
         if (!pumpExists) {
-
             message =
                 "Команда pump отсутствует в specification.functions. Команда не отправлена."
-
             render()
-
             return
         }
 
@@ -1022,13 +1089,11 @@ class MainActivity : Activity() {
 
                     message =
                         if (result.optBoolean("success", false)) {
-
                             if (open) {
                                 "Tuya приняла команду открыть оба крана. Физическое положение клапанов отдельно не подтверждено."
                             } else {
                                 "Tuya приняла команду закрыть оба крана. Физическое положение клапанов отдельно не подтверждено."
                             }
-
                         } else {
                             "Ответ сервера получен; проверьте журнал Tuya."
                         }
@@ -1039,7 +1104,6 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
 
                 handler.post {
-
                     loading = false
 
                     message =
