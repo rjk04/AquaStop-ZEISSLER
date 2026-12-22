@@ -291,6 +291,8 @@ class MainActivity : Activity() {
         val swipe = SwipeRefreshLayout(this).apply {
             setColorSchemeColors(blue, green)
 
+            isEnabled = !loading && !polling && !historyLoading
+
             setOnRefreshListener {
                 refreshTuya(includeSubDevices = true)
             }
@@ -477,7 +479,7 @@ class MainActivity : Activity() {
             button(
                 "ЗАКРЫТЬ ОБА",
                 red,
-                controllerOnline == true && !loading
+                controllerOnline == true && !loading && !polling
             ) {
                 sendPump(false, automatic = false)
             },
@@ -490,6 +492,7 @@ class MainActivity : Activity() {
                 green,
                 controllerOnline == true &&
                     !loading &&
+                    !polling &&
                     waterState == "NORMAL" &&
                     !alarmLatched
             ) {
@@ -508,6 +511,7 @@ class MainActivity : Activity() {
                 waterState == "NORMAL" &&
                     controllerOnline == true &&
                     !loading &&
+                    !polling &&
                     alarmLatched
             ) {
                 resetAlarm()
@@ -596,7 +600,7 @@ class MainActivity : Activity() {
             button(
                 if (loading) "ОБНОВЛЕНИЕ..." else "ОБНОВИТЬ ДАННЫЕ TUYA",
                 blue,
-                !loading
+                !loading && !polling && !historyLoading
             ) {
                 refreshTuya(includeSubDevices = true)
             }
@@ -677,7 +681,7 @@ class MainActivity : Activity() {
 
         add(
             root,
-            button("ПРОВЕРИТЬ TUYA", blue, !loading) {
+            button("ПРОВЕРИТЬ TUYA", blue, !loading && !polling) {
                 val value = input.text.toString().trim()
 
                 if (value.isNotBlank()) {
@@ -855,7 +859,7 @@ class MainActivity : Activity() {
             button(
                 if (historyLoading) "ЗАГРУЗКА ИСТОРИИ..." else "ЗАГРУЗИТЬ ИСТОРИЮ TUYA",
                 blue,
-                !historyLoading && !loading
+                !historyLoading && !loading && !polling
             ) {
                 loadReportLogs()
             }
@@ -865,7 +869,7 @@ class MainActivity : Activity() {
 
         add(
             root,
-            button("ОБНОВИТЬ ДАННЫЕ УСТРОЙСТВА", blue, !loading) {
+            button("ОБНОВИТЬ ДАННЫЕ УСТРОЙСТВА", blue, !loading && !polling) {
                 refreshTuya(includeSubDevices = true)
             }
         )
@@ -881,7 +885,16 @@ class MainActivity : Activity() {
 
     private fun loadReportLogs() {
 
-        if (historyLoading || loading || polling) return
+        if (historyLoading || loading) return
+
+        if (polling) {
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    loadReportLogs()
+                }
+            }, 300)
+            return
+        }
 
         if (apiKey.isBlank()) {
             reportLogsMessage = "Сначала сохраните API-ключ"
@@ -999,7 +1012,7 @@ class MainActivity : Activity() {
         silent: Boolean = false
     ) {
 
-        if (loading || polling) return
+        if (loading || polling || historyLoading) return
 
         if (apiKey.isBlank()) {
             if (!silent) {
@@ -1076,7 +1089,8 @@ class MainActivity : Activity() {
                     spec.optJSONArray("functions") ?: functions
 
                 val newStatus =
-                    statusResponse.optJSONArray("result") ?: JSONArray()
+                    statusResponse.optJSONArray("result")
+                        ?: throw Exception("В ответе Tuya отсутствует список status")
 
                 val online: Boolean? =
                     if (device.has("online")) {
@@ -1085,40 +1099,8 @@ class MainActivity : Activity() {
                         null
                     }
 
-                var state = "НЕИЗВЕСТНО"
-                var pump: Boolean? = null
-
-                for (i in 0 until newStatus.length()) {
-                    val item = newStatus.optJSONObject(i) ?: continue
-
-                    when (
-                        item.optString("code")
-                            .lowercase(Locale.ROOT)
-                    ) {
-                        "water_sensor_state",
-                        "watersensor_state",
-                        "water_sensor_status" -> {
-
-                            state = when (
-                                item.optString("value")
-                                    .lowercase(Locale.ROOT)
-                            ) {
-                                "normal" -> "NORMAL"
-                                "alarm" -> "ALARM"
-                                else -> "НЕИЗВЕСТНО"
-                            }
-                        }
-
-                        "pump" -> {
-                            pump = when (val value = item.opt("value")) {
-                                is Boolean -> value
-                                else ->
-                                    value.toString().equals("true", true) ||
-                                        value.toString() == "1"
-                            }
-                        }
-                    }
-                }
+                val state = readWaterState(newStatus)
+                val pump = readPumpValue(newStatus)
 
                 var newSubDevices = subDevices
                 var newSubDevicesMessage = subDevicesMessage
@@ -1174,23 +1156,26 @@ class MainActivity : Activity() {
                     val changed =
                         fingerprint != lastDataFingerprint
 
+                    // Обновляем полученные значения при каждой успешной проверке.
+                    // Fingerprint используется только для определения изменений.
+
+                    controllerOnline = online
+
+                    deviceName =
+                        device.optString("name", "Имя не передано")
+
+                    deviceId =
+                        device.optString("id", "ID не передан")
+
+                    waterState = state
+                    functions = newFunctions
+                    statusItems = newStatus
+                    pumpValue = pump
+
+                    subDevices = newSubDevices
+                    subDevicesMessage = newSubDevicesMessage
+
                     if (changed) {
-
-                        controllerOnline = online
-
-                        deviceName =
-                            device.optString("name", "Имя не передано")
-
-                        deviceId =
-                            device.optString("id", "ID не передан")
-
-                        waterState = state
-                        functions = newFunctions
-                        statusItems = newStatus
-                        pumpValue = pump
-
-                        subDevices = newSubDevices
-                        subDevicesMessage = newSubDevicesMessage
 
                         lastDataFingerprint = fingerprint
 
@@ -1216,6 +1201,7 @@ class MainActivity : Activity() {
 
                         message =
                             "ТРЕВОГА: получен сигнал от контроллера. Приложение не отправляет автоматические команды клапанам."
+
                     } else if (!silent) {
                         message =
                             if (changed) {
@@ -1230,7 +1216,12 @@ class MainActivity : Activity() {
                         Locale.getDefault()
                     ).format(Date())
 
-                    loading = false
+                    // При тихой проверке не сбрасываем loading:
+                    // пользовательская операция могла быть поставлена в очередь.
+                    if (!silent) {
+                        loading = false
+                    }
+
                     polling = false
 
                     val mustRender =
@@ -1251,7 +1242,11 @@ class MainActivity : Activity() {
                     val oldOnline = controllerOnline
 
                     controllerOnline = null
-                    loading = false
+
+                    if (!silent) {
+                        loading = false
+                    }
+
                     polling = false
 
                     message = e.message ?: "Ошибка подключения"
@@ -1272,11 +1267,14 @@ class MainActivity : Activity() {
     private fun readWaterState(items: JSONArray): String {
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
+
             when (item.optString("code").lowercase(Locale.ROOT)) {
                 "water_sensor_state",
                 "watersensor_state",
                 "water_sensor_status" -> {
-                    return when (item.optString("value").lowercase(Locale.ROOT)) {
+                    return when (
+                        item.optString("value").lowercase(Locale.ROOT)
+                    ) {
                         "normal" -> "NORMAL"
                         "alarm" -> "ALARM"
                         else -> "НЕИЗВЕСТНО"
@@ -1284,12 +1282,14 @@ class MainActivity : Activity() {
                 }
             }
         }
+
         return "НЕИЗВЕСТНО"
     }
 
     private fun readPumpValue(items: JSONArray): Boolean? {
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
+
             if (item.optString("code").equals("pump", true)) {
                 return when (val value = item.opt("value")) {
                     is Boolean -> value
@@ -1302,11 +1302,24 @@ class MainActivity : Activity() {
                 }
             }
         }
+
         return null
     }
 
     private fun resetAlarm() {
-        if (loading || polling) return
+
+        if (loading) return
+
+        // Если идёт тихая проверка, ждём её завершения.
+        // После ожидания все условия безопасности проверяются заново.
+        if (polling) {
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    resetAlarm()
+                }
+            }, 300)
+            return
+        }
 
         if (!alarmLatched) {
             message = "Активной блокировки приложения нет."
@@ -1327,10 +1340,15 @@ class MainActivity : Activity() {
         }
 
         val buzzerExists = (0 until functions.length()).any { i ->
-            functions.optJSONObject(i)?.optString("code")?.equals("buzzer", true) == true
+            functions.optJSONObject(i)
+                ?.optString("code")
+                ?.equals("buzzer", true) == true
         }
+
         val pumpExists = (0 until functions.length()).any { i ->
-            functions.optJSONObject(i)?.optString("code")?.equals("pump", true) == true
+            functions.optJSONObject(i)
+                ?.optString("code")
+                ?.equals("pump", true) == true
         }
 
         if (!buzzerExists || !pumpExists) {
@@ -1348,6 +1366,7 @@ class MainActivity : Activity() {
                 val api = TuyaApi(serverUrl, apiKey)
 
                 val buzzerResult = api.sendCommand("buzzer", false)
+
                 if (!buzzerResult.optBoolean("success", false)) {
                     throw Exception(
                         buzzerResult.optString(
@@ -1358,6 +1377,7 @@ class MainActivity : Activity() {
                 }
 
                 val closeResult = api.sendCommand("pump", false)
+
                 if (!closeResult.optBoolean("success", false)) {
                     throw Exception(
                         closeResult.optString(
@@ -1368,6 +1388,7 @@ class MainActivity : Activity() {
                 }
 
                 val firstOverview = api.getOverview()
+
                 val firstStatus = firstOverview.optJSONObject("status")
                     ?: throw Exception("В ответе нет блока status после сброса")
 
@@ -1380,12 +1401,16 @@ class MainActivity : Activity() {
                     )
                 }
 
-                var checkedItems = firstStatus.optJSONArray("result") ?: JSONArray()
+                var checkedItems =
+                    firstStatus.optJSONArray("result") ?: JSONArray()
+
                 var checkedWaterState = readWaterState(checkedItems)
                 var checkedPump = readPumpValue(checkedItems)
 
                 if (checkedPump == true) {
-                    val retryCloseResult = api.sendCommand("pump", false)
+
+                    val retryCloseResult =
+                        api.sendCommand("pump", false)
 
                     if (!retryCloseResult.optBoolean("success", false)) {
                         throw Exception(
@@ -1397,8 +1422,10 @@ class MainActivity : Activity() {
                     }
 
                     val verifyOverview = api.getOverview()
-                    val verifyStatus = verifyOverview.optJSONObject("status")
-                        ?: throw Exception("Нет status при повторной проверке pump")
+
+                    val verifyStatus =
+                        verifyOverview.optJSONObject("status")
+                            ?: throw Exception("Нет status при повторной проверке pump")
 
                     if (!verifyStatus.optBoolean("success", false)) {
                         throw Exception(
@@ -1409,7 +1436,9 @@ class MainActivity : Activity() {
                         )
                     }
 
-                    checkedItems = verifyStatus.optJSONArray("result") ?: JSONArray()
+                    checkedItems =
+                        verifyStatus.optJSONArray("result") ?: JSONArray()
+
                     checkedWaterState = readWaterState(checkedItems)
                     checkedPump = readPumpValue(checkedItems)
                 }
@@ -1419,6 +1448,7 @@ class MainActivity : Activity() {
                 val finalStatusItems = checkedItems
 
                 handler.post {
+
                     loading = false
                     statusItems = finalStatusItems
                     waterState = finalWaterState
@@ -1429,7 +1459,10 @@ class MainActivity : Activity() {
                         Locale.getDefault()
                     ).format(Date())
 
-                    if (finalWaterState == "NORMAL" && finalPumpValue == false) {
+                    if (finalWaterState == "NORMAL" &&
+                        finalPumpValue == false
+                    ) {
+
                         alarmLatched = false
 
                         prefs.edit()
@@ -1437,7 +1470,9 @@ class MainActivity : Activity() {
                             .apply()
 
                         message = "Сигнал сброшен, Tuya приняла pump=false, water state=NORMAL и pump=OFF. Блокировка приложения снята. pump=OFF не подтверждает физическое положение клапанов; перед открытием проверьте, что оба крана закрыты."
+
                     } else {
+
                         alarmLatched = true
 
                         prefs.edit()
@@ -1463,7 +1498,9 @@ class MainActivity : Activity() {
                 }
 
             } catch (e: Exception) {
+
                 handler.post {
+
                     loading = false
                     alarmLatched = true
 
@@ -1472,6 +1509,7 @@ class MainActivity : Activity() {
                         .apply()
 
                     message = "Ошибка сброса. Блокировка сохранена: ${e.message ?: "неизвестная ошибка"}"
+
                     render()
                 }
             }
@@ -1483,7 +1521,18 @@ class MainActivity : Activity() {
         automatic: Boolean
     ) {
 
-        if (loading || polling) return
+        if (loading) return
+
+        // Не отправляем команду параллельно с опросом.
+        // Дожидаемся его окончания и повторно проверяем безопасность.
+        if (polling) {
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    sendPump(open, automatic)
+                }
+            }, 300)
+            return
+        }
 
         if (controllerOnline != true) {
             message = "Команда запрещена: контроллер не в сети"
@@ -1501,7 +1550,8 @@ class MainActivity : Activity() {
         val pumpExists =
             (0 until functions.length()).any { i ->
                 functions.optJSONObject(i)
-                    ?.optString("code") == "pump"
+                    ?.optString("code")
+                    ?.equals("pump", true) == true
             }
 
         if (!pumpExists) {
@@ -1537,7 +1587,9 @@ class MainActivity : Activity() {
                 handler.post {
 
                     loading = false
-                    pumpValue = open
+
+                    // pumpValue здесь не подменяем командой.
+                    // Фактическое значение будет получено следующим опросом Tuya.
 
                     message =
                         if (result.optBoolean("success", false)) {
