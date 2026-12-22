@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private var page = "home"
     private var apiKey = ""
     private var loading = false
+    private var historyLoading = false
     private var controllerOnline: Boolean? = null
 
     private var deviceName = "Не получено"
@@ -62,13 +63,16 @@ class MainActivity : Activity() {
     private var subDevices = JSONArray()
     private var subDevicesMessage = "Список ещё не запрашивался"
 
+    // История отчётов Tuya
+    private var reportLogs = JSONObject()
+    private var reportLogsMessage = "История ещё не запрашивалась"
+    private var reportLogsTime = "Нет загрузки"
+
     private var pumpValue: Boolean? = null
     private var alarmLatched = false
     private var alarmCloseSent = false
 
     private var sensorNames = mutableListOf<String>()
-
-    // Отпечаток последних полученных данных.
     private var lastDataFingerprint = ""
 
     private data class SensorInfo(
@@ -120,7 +124,6 @@ class MainActivity : Activity() {
 
         render()
 
-        // Первичная ручная загрузка при запуске приложения.
         if (apiKey.isNotBlank()) {
             refreshTuya(includeSubDevices = true)
         }
@@ -128,12 +131,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // Автоматический опрос отключён.
     }
 
     override fun onPause() {
         super.onPause()
-        // Автоматический опрос отключён.
     }
 
     override fun onDestroy() {
@@ -316,7 +317,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "ZEISSLER · TUYA CLOUD · VERSION 5.5",
+                "ZEISSLER · TUYA CLOUD · VERSION 5.6",
                 11f,
                 blue,
                 true
@@ -726,10 +727,7 @@ class MainActivity : Activity() {
             text("ПОДЧИНЁННЫЕ УСТРОЙСТВА TUYA", 14f, blue, true)
         )
 
-        add(
-            box,
-            text(subDevicesMessage, 12f, orange)
-        )
+        add(box, text(subDevicesMessage, 12f, orange))
 
         if (subDevices.length() == 0) {
             add(
@@ -774,9 +772,66 @@ class MainActivity : Activity() {
 
         add(root, box)
 
+        // История отчётов Tuya
+        val historyBox = panel()
+
+        add(
+            historyBox,
+            text("ИСТОРИЯ ОТЧЁТОВ TUYA", 16f, white, true)
+        )
+
+        add(
+            historyBox,
+            text(
+                "История нужна, чтобы проверить, какие параметры контроллер отправляет в облако.",
+                11f,
+                muted
+            )
+        )
+
+        add(
+            historyBox,
+            text(reportLogsMessage, 12f, orange)
+        )
+
+        add(
+            historyBox,
+            text("Последняя загрузка: $reportLogsTime", 11f, muted)
+        )
+
+        if (reportLogs.length() > 0) {
+            val prettyHistory = try {
+                reportLogs.toString(2)
+            } catch (_: Exception) {
+                reportLogs.toString()
+            }
+
+            add(
+                historyBox,
+                text(
+                    prettyHistory,
+                    10f,
+                    white
+                )
+            )
+        }
+
+        add(
+            historyBox,
+            button(
+                if (historyLoading) "ЗАГРУЗКА ИСТОРИИ..." else "ЗАГРУЗИТЬ ИСТОРИЮ TUYA",
+                blue,
+                !historyLoading && !loading
+            ) {
+                loadReportLogs()
+            }
+        )
+
+        add(root, historyBox)
+
         add(
             root,
-            button("ОБНОВИТЬ", blue, !loading) {
+            button("ОБНОВИТЬ ДАННЫЕ УСТРОЙСТВА", blue, !loading) {
                 refreshTuya(includeSubDevices = true)
             }
         )
@@ -788,6 +843,65 @@ class MainActivity : Activity() {
                 render()
             }
         )
+    }
+
+    private fun loadReportLogs() {
+
+        if (historyLoading || loading) return
+
+        if (apiKey.isBlank()) {
+            reportLogsMessage = "Сначала сохраните API-ключ"
+            render()
+            return
+        }
+
+        historyLoading = true
+        reportLogsMessage = "Запрашиваем историю у Tuya Cloud..."
+        render()
+
+        executor.execute {
+
+            try {
+                val response =
+                    TuyaApi(serverUrl, apiKey).getReportLogs()
+
+                handler.post {
+
+                    reportLogs = response
+                    historyLoading = false
+
+                    reportLogsMessage =
+                        if (response.optBoolean("success", false)) {
+                            "История получена от сервера. Проверьте содержимое ниже."
+                        } else {
+                            "Сервер вернул ответ, но запрос не подтверждён как успешный."
+                        }
+
+                    reportLogsTime = SimpleDateFormat(
+                        "dd.MM.yyyy HH:mm:ss",
+                        Locale.getDefault()
+                    ).format(Date())
+
+                    render()
+                }
+
+            } catch (e: Exception) {
+
+                handler.post {
+
+                    historyLoading = false
+                    reportLogsMessage =
+                        "Ошибка получения истории: ${e.message ?: "неизвестная ошибка"}"
+
+                    reportLogsTime = SimpleDateFormat(
+                        "dd.MM.yyyy HH:mm:ss",
+                        Locale.getDefault()
+                    ).format(Date())
+
+                    render()
+                }
+            }
+        }
     }
 
     private fun addSensorDialog() {
@@ -823,8 +937,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Формируем отпечаток только из значимых данных.
-    // Время проверки и служебные поля в сравнение не входят.
     private fun makeFingerprint(
         device: JSONObject,
         newFunctions: JSONArray,
@@ -897,12 +1009,9 @@ class MainActivity : Activity() {
                 val device =
                     deviceResponse.optJSONObject("result") ?: JSONObject()
 
-                // Сначала берём спецификацию из overview.
                 var specResponse =
                     overview.optJSONObject("specification")
 
-                // Если её нет или запрос неуспешен,
-                // отдельно обращаемся к /api/specification.
                 if (specResponse == null ||
                     !specResponse.optBoolean("success", false)
                 ) {
@@ -1068,7 +1177,6 @@ class MainActivity : Activity() {
 
                     var shouldClose = false
 
-                    // Обработка тревоги по полученному состоянию.
                     if (state == "ALARM") {
 
                         alarmLatched = true
