@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "ru.aquastop.zeissler"
-        minSdk = 23
+        minSdk = 24
         targetSdk = 35
         versionCode = 7
         versionName = "6.0"
