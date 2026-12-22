@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1093202670810",
+    "project_id": "aquastop-zeier",
+    "storage_bucket": "aquastop-zeier.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1093202670810:android:d26da14271497bb70b61e3",
+        "android_client_info": {
+          "package_name": "ru.aquastop.zeissler"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCsRi31KV2T23i-Lp6q0Gxdgvaq-P9BofM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
