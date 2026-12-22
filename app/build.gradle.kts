@@ -1,6 +1,8 @@
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("com.google.gms.google-services")
 }
 
 android {
@@ -11,8 +13,8 @@ android {
         applicationId = "ru.aquastop.zeissler"
         minSdk = 23
         targetSdk = 35
-        versionCode = 6
-        versionName = "5.4"
+        versionCode = 7
+        versionName = "6.0"
     }
 
     compileOptions {
@@ -27,4 +29,7 @@ android {
 
 dependencies {
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
+    implementation("com.google.firebase:firebase-messaging")
 }
