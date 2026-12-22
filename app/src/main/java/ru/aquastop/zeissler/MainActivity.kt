@@ -1,6 +1,10 @@
 package ru.aquastop.zeissler
 
 import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import com.google.firebase.messaging.FirebaseMessaging
 import android.app.AlertDialog
 import android.os.Bundle
 import android.os.Handler
@@ -104,6 +108,27 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) {
+    if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+        != PackageManager.PERMISSION_GRANTED
+    ) {
+        requestPermissions(
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            2001
+        )
+    }
+}
+        FirebaseMessaging.getInstance().token
+    .addOnCompleteListener { task ->
+        if (task.isSuccessful) {
+            val token = task.result
+
+            getSharedPreferences("aquastop_fcm", MODE_PRIVATE)
+                .edit()
+                .putString("fcm_token", token)
+                .apply()
+        }
+    }
 
         apiKey = prefs.getString("aquastop_api_key", "") ?: ""
         alarmLatched = prefs.getBoolean("alarm_latched", false)
