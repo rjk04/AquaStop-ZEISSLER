@@ -316,7 +316,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "ZEISSLER · TUYA CLOUD · VERSION 5.7",
+                "ZEISSLER · TUYA CLOUD · VERSION 5.8",
                 11f,
                 blue,
                 true
@@ -448,21 +448,27 @@ class MainActivity : Activity() {
             },
             LinearLayout.LayoutParams(0, dp(50), 1f)
         )
-                add(valves, controls)
+
+        add(valves, controls)
 
         add(
             valves,
             button(
-                "СБРОС ВРЕМЕННО ОТКЛЮЧЁН",
-                muted,
-                false
-            ) { }
+                "СБРОС ТРЕВОГИ",
+                blue,
+                waterState == "NORMAL" &&
+                    controllerOnline == true &&
+                    !loading &&
+                    alarmLatched
+            ) {
+                resetAlarm()
+            }
         )
 
         add(
             valves,
             text(
-                "Сброс временно отключён: команда buzzer=false неожиданно сопровождалась открытием кранов. Приложение не отправляет команду сброса и не открывает краны автоматически.",
+                "Сброс отправляет buzzer=false. Затем приложение проверяет состояние. Если pump=ON, отправляет только pump=false и проверяет повторно. Команда pump=true при сбросе не отправляется.",
                 11f,
                 orange
             )
@@ -572,8 +578,7 @@ class MainActivity : Activity() {
             )
         )
     }
-
-    private fun connectionScreen(root: LinearLayout) {
+        private fun connectionScreen(root: LinearLayout) {
 
         add(root, text("ПОДКЛЮЧЕНИЕ TUYA CLOUD", 22f, white, true))
 
@@ -897,7 +902,7 @@ class MainActivity : Activity() {
 
         AlertDialog.Builder(this)
             .setTitle("Добавить карточку датчика")
-                        .setView(input)
+            .setView(input)
             .setPositiveButton("Добавить") { _, _ ->
 
                 val name = input.text.toString().trim()
@@ -943,8 +948,7 @@ class MainActivity : Activity() {
 
         return result.toString()
     }
-
-    private fun refreshTuya(includeSubDevices: Boolean = false) {
+        private fun refreshTuya(includeSubDevices: Boolean = false) {
 
         if (loading) return
 
@@ -1186,6 +1190,157 @@ class MainActivity : Activity() {
                         Locale.getDefault()
                     ).format(Date())
 
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun readWaterState(items: JSONArray): String {
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            when (item.optString("code").lowercase(Locale.ROOT)) {
+                "water_sensor_state",
+                "watersensor_state",
+                "water_sensor_status" -> {
+                    return when (item.optString("value").lowercase(Locale.ROOT)) {
+                        "normal" -> "NORMAL"
+                        "alarm" -> "ALARM"
+                        else -> "НЕИЗВЕСТНО"
+                    }
+                }
+            }
+        }
+        return "НЕИЗВЕСТНО"
+    }
+
+    private fun readPumpValue(items: JSONArray): Boolean? {
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            if (item.optString("code").equals("pump", true)) {
+                return when (val value = item.opt("value")) {
+                    is Boolean -> value
+                    null, JSONObject.NULL -> null
+                    else -> when (value.toString().lowercase(Locale.ROOT)) {
+                        "true", "1", "on" -> true
+                        "false", "0", "off" -> false
+                        else -> null
+                    }
+                }
+            }
+        }
+        return null
+    }
+        private fun resetAlarm() {
+        if (loading) return
+
+        if (!alarmLatched) {
+            message = "Активной блокировки приложения нет."
+            render()
+            return
+        }
+
+        if (apiKey.isBlank()) {
+            message = "Сброс невозможен: не сохранён API-ключ."
+            render()
+            return
+        }
+
+        if (controllerOnline != true || waterState != "NORMAL") {
+            message = "Сброс запрещён: контроллер не в сети или состояние датчика не NORMAL."
+            render()
+            return
+        }
+
+        val buzzerExists = (0 until functions.length()).any { i ->
+            functions.optJSONObject(i)?.optString("code")?.equals("buzzer", true) == true
+        }
+
+        if (!buzzerExists) {
+            message = "Команда buzzer отсутствует в specification.functions. Сброс не выполнен."
+            render()
+            return
+        }
+
+        loading = true
+        message = "Отправляем только buzzer=false и проверяем состояние контроллера..."
+        render()
+
+        executor.execute {
+            try {
+                val api = TuyaApi(serverUrl, apiKey)
+
+                // В этой процедуре нет команды pump=true.
+                val buzzerResult = api.sendCommand("buzzer", false)
+                if (!buzzerResult.optBoolean("success", false)) {
+                    throw Exception(buzzerResult.optString("msg", "Tuya не подтвердила buzzer=false"))
+                }
+
+                val firstOverview = api.getOverview()
+                val firstStatus = firstOverview.optJSONObject("status")
+                    ?: throw Exception("В ответе нет блока status после сброса")
+                if (!firstStatus.optBoolean("success", false)) {
+                    throw Exception(firstStatus.optString("msg", "Не удалось прочитать состояние после сброса"))
+                }
+
+                var checkedItems = firstStatus.optJSONArray("result") ?: JSONArray()
+                var checkedWaterState = readWaterState(checkedItems)
+                var checkedPump = readPumpValue(checkedItems)
+
+                // Если после buzzer=false контроллер сам выставил pump=ON,
+                // отправляем только pump=false. Это реактивная проверка и
+                // она не гарантирует, что клапаны не успели открыться.
+                if (checkedPump == true) {
+                    val closeResult = api.sendCommand("pump", false)
+                    if (!closeResult.optBoolean("success", false)) {
+                        throw Exception(closeResult.optString("msg", "Не удалось отправить pump=false"))
+                    }
+
+                    val verifyOverview = api.getOverview()
+                    val verifyStatus = verifyOverview.optJSONObject("status")
+                        ?: throw Exception("Нет status при повторной проверке pump")
+                    if (!verifyStatus.optBoolean("success", false)) {
+                        throw Exception(verifyStatus.optString("msg", "Повторная проверка состояния не удалась"))
+                    }
+
+                    checkedItems = verifyStatus.optJSONArray("result") ?: JSONArray()
+                    checkedWaterState = readWaterState(checkedItems)
+                    checkedPump = readPumpValue(checkedItems)
+                }
+
+                val finalWaterState = checkedWaterState
+                val finalPumpValue = checkedPump
+                val finalStatusItems = checkedItems
+
+                handler.post {
+                    loading = false
+                    statusItems = finalStatusItems
+                    waterState = finalWaterState
+                    pumpValue = finalPumpValue
+                    lastCheck = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+
+                    if (finalWaterState == "NORMAL" && finalPumpValue == false) {
+                        alarmLatched = false
+                        prefs.edit().putBoolean("alarm_latched", false).apply()
+                        message = "Сброс подтверждён: buzzer выключен, water state=NORMAL, pump=OFF. Команда pump=true не отправлялась. Значение pump не является подтверждением физического положения клапанов."
+                    } else {
+                        alarmLatched = true
+                        prefs.edit().putBoolean("alarm_latched", true).apply()
+                        message = when {
+                            finalWaterState == "ALARM" -> "Сброс не завершён: контроллер всё ещё сообщает ALARM. Блокировка сохранена."
+                            finalWaterState != "NORMAL" -> "Сброс не завершён: состояние датчика неизвестно. Блокировка сохранена."
+                            finalPumpValue == true -> "Сброс не завершён: pump всё ещё ON после команды закрытия. Блокировка сохранена."
+                            else -> "Сброс не завершён: состояние pump не подтверждено. Блокировка сохранена."
+                        }
+                    }
+                    render()
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    loading = false
+                    alarmLatched = true
+                    prefs.edit().putBoolean("alarm_latched", true).apply()
+                    message = "Ошибка сброса. Блокировка сохранена: ${e.message ?: "неизвестная ошибка"}"
                     render()
                 }
             }
