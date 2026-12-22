@@ -45,6 +45,24 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
 
+    @Volatile
+    private var polling = false
+
+    private val autoRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+
+            if (apiKey.isNotBlank() && page != "connection") {
+                refreshTuya(
+                    includeSubDevices = false,
+                    silent = true
+                )
+            }
+
+            handler.postDelayed(this, 5000)
+        }
+    }
+
     private val prefs by lazy {
         getSharedPreferences("aquastop_settings", MODE_PRIVATE)
     }
@@ -67,7 +85,6 @@ class MainActivity : Activity() {
     private var subDevices = JSONArray()
     private var subDevicesMessage = "Список ещё не запрашивался"
 
-    // История отчётов Tuya
     private var reportLogs = JSONObject()
     private var reportLogsMessage = "История ещё не запрашивалась"
     private var reportLogsTime = "Нет загрузки"
@@ -108,27 +125,29 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) {
-    if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-        != PackageManager.PERMISSION_GRANTED
-    ) {
-        requestPermissions(
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            2001
-        )
-    }
-}
-        FirebaseMessaging.getInstance().token
-    .addOnCompleteListener { task ->
-        if (task.isSuccessful) {
-            val token = task.result
 
-            getSharedPreferences("aquastop_fcm", MODE_PRIVATE)
-                .edit()
-                .putString("fcm_token", token)
-                .apply()
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    2001
+                )
+            }
         }
-    }
+
+        FirebaseMessaging.getInstance().token
+            .addOnCompleteListener { task ->
+                if (task.isSuccessful) {
+                    val token = task.result
+
+                    getSharedPreferences("aquastop_fcm", MODE_PRIVATE)
+                        .edit()
+                        .putString("fcm_token", token)
+                        .apply()
+                }
+            }
 
         apiKey = prefs.getString("aquastop_api_key", "") ?: ""
         alarmLatched = prefs.getBoolean("alarm_latched", false)
@@ -155,13 +174,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+
+        handler.removeCallbacks(autoRefreshRunnable)
+        handler.postDelayed(autoRefreshRunnable, 5000)
     }
 
     override fun onPause() {
+        handler.removeCallbacks(autoRefreshRunnable)
         super.onPause()
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(autoRefreshRunnable)
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -333,7 +357,8 @@ class MainActivity : Activity() {
             else -> orange
         }
     }
-        private fun homeScreen(root: LinearLayout) {
+
+    private fun homeScreen(root: LinearLayout) {
 
         add(root, text("АКВАСТОП", 26f, white, true))
 
@@ -372,7 +397,7 @@ class MainActivity : Activity() {
         add(status, text(message, 12f, muted))
         add(status, text("Последняя проверка: $lastCheck", 11f, muted))
         add(status, text("Последнее изменение данных: $lastDataChange", 11f, muted))
-        add(status, text("Автоматическое обновление: ВЫКЛЮЧЕНО", 11f, blue))
+        add(status, text("Автоматическое обновление: КАЖДЫЕ 5 СЕКУНД", 11f, blue))
 
         add(root, status)
 
@@ -675,7 +700,8 @@ class MainActivity : Activity() {
             }
         )
     }
-        private fun diagnosticsScreen(root: LinearLayout) {
+
+    private fun diagnosticsScreen(root: LinearLayout) {
 
         add(root, text("ДИАГНОСТИКА TUYA", 22f, white, true))
 
@@ -785,7 +811,6 @@ class MainActivity : Activity() {
 
         add(root, box)
 
-        // История отчётов Tuya
         val historyBox = panel()
 
         add(
@@ -821,11 +846,7 @@ class MainActivity : Activity() {
 
             add(
                 historyBox,
-                text(
-                    prettyHistory,
-                    10f,
-                    white
-                )
+                text(prettyHistory, 10f, white)
             )
         }
 
@@ -860,7 +881,7 @@ class MainActivity : Activity() {
 
     private fun loadReportLogs() {
 
-        if (historyLoading || loading) return
+        if (historyLoading || loading || polling) return
 
         if (apiKey.isBlank()) {
             reportLogsMessage = "Сначала сохраните API-ключ"
@@ -949,7 +970,8 @@ class MainActivity : Activity() {
             .setNegativeButton("Отмена", null)
             .show()
     }
-        private fun makeFingerprint(
+
+    private fun makeFingerprint(
         device: JSONObject,
         newFunctions: JSONArray,
         newStatus: JSONArray,
@@ -972,20 +994,29 @@ class MainActivity : Activity() {
         return result.toString()
     }
 
-    private fun refreshTuya(includeSubDevices: Boolean = false) {
+    private fun refreshTuya(
+        includeSubDevices: Boolean = false,
+        silent: Boolean = false
+    ) {
 
-        if (loading) return
+        if (loading || polling) return
 
         if (apiKey.isBlank()) {
-            message = "Сначала введите и сохраните API-ключ"
-            page = "connection"
-            render()
+            if (!silent) {
+                message = "Сначала введите и сохраните API-ключ"
+                page = "connection"
+                render()
+            }
             return
         }
 
-        loading = true
-        message = "Проверяем данные Tuya Cloud вручную..."
-        render()
+        if (silent) {
+            polling = true
+        } else {
+            loading = true
+            message = "Проверяем данные Tuya Cloud вручную..."
+            render()
+        }
 
         executor.execute {
 
@@ -1137,6 +1168,9 @@ class MainActivity : Activity() {
 
                 handler.post {
 
+                    val oldOnline = controllerOnline
+                    val oldAlarmLatched = alarmLatched
+
                     val changed =
                         fingerprint != lastDataFingerprint
 
@@ -1171,21 +1205,7 @@ class MainActivity : Activity() {
                             "dd.MM.yyyy HH:mm:ss",
                             Locale.getDefault()
                         ).format(Date())
-
-                        message =
-                            "Обнаружены изменения данных. Экран обновлён."
-
-                    } else {
-                        message =
-                            "Проверка завершена. Изменений данных нет."
                     }
-
-                    lastCheck = SimpleDateFormat(
-                        "dd.MM.yyyy HH:mm:ss",
-                        Locale.getDefault()
-                    ).format(Date())
-
-                    loading = false
 
                     if (state == "ALARM") {
                         alarmLatched = true
@@ -1195,17 +1215,44 @@ class MainActivity : Activity() {
                             .apply()
 
                         message =
-                            "ТРЕВОГА: получен сигнал от контроллера. Приложение показывает тревогу, автоматические команды клапанам не отправляет."
+                            "ТРЕВОГА: получен сигнал от контроллера. Приложение не отправляет автоматические команды клапанам."
+                    } else if (!silent) {
+                        message =
+                            if (changed) {
+                                "Обнаружены изменения данных Tuya Cloud."
+                            } else {
+                                "Проверка завершена. Изменений данных нет."
+                            }
                     }
 
-                    render()
+                    lastCheck = SimpleDateFormat(
+                        "dd.MM.yyyy HH:mm:ss",
+                        Locale.getDefault()
+                    ).format(Date())
+
+                    loading = false
+                    polling = false
+
+                    val mustRender =
+                        !silent ||
+                            changed ||
+                            oldOnline != controllerOnline ||
+                            oldAlarmLatched != alarmLatched
+
+                    if (mustRender) {
+                        render()
+                    }
                 }
 
             } catch (e: Exception) {
 
                 handler.post {
+
+                    val oldOnline = controllerOnline
+
                     controllerOnline = null
                     loading = false
+                    polling = false
 
                     message = e.message ?: "Ошибка подключения"
 
@@ -1214,12 +1261,15 @@ class MainActivity : Activity() {
                         Locale.getDefault()
                     ).format(Date())
 
-                    render()
+                    if (!silent || oldOnline != null) {
+                        render()
+                    }
                 }
             }
         }
     }
-        private fun readWaterState(items: JSONArray): String {
+
+    private fun readWaterState(items: JSONArray): String {
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
             when (item.optString("code").lowercase(Locale.ROOT)) {
@@ -1256,7 +1306,7 @@ class MainActivity : Activity() {
     }
 
     private fun resetAlarm() {
-        if (loading) return
+        if (loading || polling) return
 
         if (!alarmLatched) {
             message = "Активной блокировки приложения нет."
@@ -1283,8 +1333,6 @@ class MainActivity : Activity() {
             functions.optJSONObject(i)?.optString("code")?.equals("pump", true) == true
         }
 
-        // Проверяем наличие обеих команд заранее: нельзя отключать сигнал,
-        // если приложение не сможет сразу отправить команду закрытия.
         if (!buzzerExists || !pumpExists) {
             message = "Сброс запрещён: в specification.functions должны присутствовать buzzer и pump. Блокировка сохранена."
             render()
@@ -1299,7 +1347,6 @@ class MainActivity : Activity() {
             try {
                 val api = TuyaApi(serverUrl, apiKey)
 
-                // Сначала отключаем звуковой сигнал контроллера.
                 val buzzerResult = api.sendCommand("buzzer", false)
                 if (!buzzerResult.optBoolean("success", false)) {
                     throw Exception(
@@ -1310,9 +1357,6 @@ class MainActivity : Activity() {
                     )
                 }
 
-                // Сразу после buzzer=false отправляем pump=false:
-                // не читаем состояние и не ждём появления pump=ON.
-                // Команда pump=true в процедуре сброса не используется.
                 val closeResult = api.sendCommand("pump", false)
                 if (!closeResult.optBoolean("success", false)) {
                     throw Exception(
@@ -1323,10 +1367,10 @@ class MainActivity : Activity() {
                     )
                 }
 
-                // После обеих команд читаем состояние контроллера.
                 val firstOverview = api.getOverview()
                 val firstStatus = firstOverview.optJSONObject("status")
                     ?: throw Exception("В ответе нет блока status после сброса")
+
                 if (!firstStatus.optBoolean("success", false)) {
                     throw Exception(
                         firstStatus.optString(
@@ -1340,10 +1384,9 @@ class MainActivity : Activity() {
                 var checkedWaterState = readWaterState(checkedItems)
                 var checkedPump = readPumpValue(checkedItems)
 
-                // Если контроллер всё ещё сообщает pump=ON, повторяем
-                // только команду закрытия и ещё раз читаем состояние.
                 if (checkedPump == true) {
                     val retryCloseResult = api.sendCommand("pump", false)
+
                     if (!retryCloseResult.optBoolean("success", false)) {
                         throw Exception(
                             retryCloseResult.optString(
@@ -1356,6 +1399,7 @@ class MainActivity : Activity() {
                     val verifyOverview = api.getOverview()
                     val verifyStatus = verifyOverview.optJSONObject("status")
                         ?: throw Exception("Нет status при повторной проверке pump")
+
                     if (!verifyStatus.optBoolean("success", false)) {
                         throw Exception(
                             verifyStatus.optString(
@@ -1379,6 +1423,7 @@ class MainActivity : Activity() {
                     statusItems = finalStatusItems
                     waterState = finalWaterState
                     pumpValue = finalPumpValue
+
                     lastCheck = SimpleDateFormat(
                         "dd.MM.yyyy HH:mm:ss",
                         Locale.getDefault()
@@ -1386,35 +1431,46 @@ class MainActivity : Activity() {
 
                     if (finalWaterState == "NORMAL" && finalPumpValue == false) {
                         alarmLatched = false
+
                         prefs.edit()
                             .putBoolean("alarm_latched", false)
                             .apply()
+
                         message = "Сигнал сброшен, Tuya приняла pump=false, water state=NORMAL и pump=OFF. Блокировка приложения снята. pump=OFF не подтверждает физическое положение клапанов; перед открытием проверьте, что оба крана закрыты."
                     } else {
                         alarmLatched = true
+
                         prefs.edit()
                             .putBoolean("alarm_latched", true)
                             .apply()
+
                         message = when {
                             finalWaterState == "ALARM" ->
                                 "Сброс не завершён: контроллер всё ещё сообщает ALARM. Блокировка сохранена."
+
                             finalWaterState != "NORMAL" ->
                                 "Сброс не завершён: состояние датчика неизвестно. Блокировка сохранена."
+
                             finalPumpValue == true ->
                                 "Сброс не завершён: pump всё ещё ON после команды закрытия. Блокировка сохранена."
+
                             else ->
                                 "Сброс не завершён: состояние pump не подтверждено. Блокировка сохранена."
                         }
                     }
+
                     render()
                 }
+
             } catch (e: Exception) {
                 handler.post {
                     loading = false
                     alarmLatched = true
+
                     prefs.edit()
                         .putBoolean("alarm_latched", true)
                         .apply()
+
                     message = "Ошибка сброса. Блокировка сохранена: ${e.message ?: "неизвестная ошибка"}"
                     render()
                 }
@@ -1427,7 +1483,7 @@ class MainActivity : Activity() {
         automatic: Boolean
     ) {
 
-        if (loading) return
+        if (loading || polling) return
 
         if (controllerOnline != true) {
             message = "Команда запрещена: контроллер не в сети"
