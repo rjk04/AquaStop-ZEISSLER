@@ -1,4 +1,3 @@
-
 package ru.aquastop.zeissler
 
 import org.json.JSONObject
@@ -9,13 +8,16 @@ class TuyaApi(
     private val serverUrl: String,
     private val apiKey: String
 ) {
+
     private fun request(
         path: String,
         method: String = "GET",
         body: String? = null
     ): JSONObject {
+
         val connection =
-            URL("$serverUrl$path").openConnection() as HttpURLConnection
+            URL("${serverUrl.trimEnd('/')}$path")
+                .openConnection() as HttpURLConnection
 
         try {
             connection.requestMethod = method
@@ -32,59 +34,70 @@ class TuyaApi(
                     "application/json; charset=utf-8"
                 )
 
-                connection.outputStream.use {
-                    it.write(body.toByteArray(Charsets.UTF_8))
+                connection.outputStream.use { output ->
+                    output.write(body.toByteArray(Charsets.UTF_8))
                 }
             }
 
-            val code = connection.responseCode
+            val responseCode = connection.responseCode
 
-            val stream = if (code in 200..299) {
-                connection.inputStream
+            val responseText = if (responseCode in 200..299) {
+                connection.inputStream.bufferedReader(Charsets.UTF_8).use {
+                    it.readText()
+                }
             } else {
-                connection.errorStream
+                val errorStream = connection.errorStream
+                val errorText = errorStream?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: "Нет подробностей ошибки"
+
+                throw Exception(
+                    "Ошибка сервера $responseCode: $errorText"
+                )
             }
 
-            val response = stream
-                ?.bufferedReader()
-                ?.use { it.readText() } ?: "{}"
+            return JSONObject(responseText)
 
-            if (code !in 200..299) {
-                throw Exception("Ошибка сервера $code: $response")
-            }
-
-            val json = JSONObject(response)
-
-            if (json.has("error")) {
-                throw Exception(json.optString("error"))
-            }
-
-            return json
         } finally {
             connection.disconnect()
         }
     }
 
+    // Основная информация о контроллере
     fun getOverview(): JSONObject {
         return request("/api/overview")
     }
 
-    // Получение списка подчинённых устройств Tuya
+    // Подчинённые устройства
     fun getSubDevices(): JSONObject {
         return request("/api/sub-devices")
     }
- fun getSpecification(): JSONObject = request("/api/specification")
 
-    fun sendCommand(code: String, value: Any): JSONObject {
+    // Спецификация контроллера
+    fun getSpecification(): JSONObject {
+        return request("/api/specification")
+    }
+
+    // История изменений параметров и тревог
+    fun getReportLogs(): JSONObject {
+        return request("/api/report-logs")
+    }
+
+    // Управление командами контроллера
+    fun sendCommand(
+        code: String,
+        value: Any
+    ): JSONObject {
+
         val body = JSONObject()
             .put("code", code)
             .put("value", value)
             .toString()
 
         return request(
-            "/api/command",
-            "POST",
-            body
+            path = "/api/command",
+            method = "POST",
+            body = body
         )
     }
 }
