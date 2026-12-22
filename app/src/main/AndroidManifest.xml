@@ -1,14 +1,11 @@
+
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Разрешение на сетевое взаимодействие -->
     <uses-permission android:name="android.permission.INTERNET" />
-
-    <!-- Доступ к информации о Wi-Fi -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-
-    <!-- Проверка состояния сетевого подключения -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="true"
@@ -27,6 +24,16 @@
             </intent-filter>
 
         </activity>
+
+        <service
+            android:name=".AquaStopMessagingService"
+            android:exported="false">
+
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+
+        </service>
 
     </application>
 
