@@ -309,8 +309,7 @@ class MainActivity : Activity() {
             else -> orange
         }
     }
-
-    private fun homeScreen(root: LinearLayout) {
+        private fun homeScreen(root: LinearLayout) {
 
         add(root, text("АКВАСТОП", 26f, white, true))
 
@@ -455,30 +454,21 @@ class MainActivity : Activity() {
         add(
             valves,
             button(
-                "РУЧНОЙ СБРОС БЛОКИРОВКИ",
+                "ВЫКЛЮЧИТЬ ЗВУК И СНЯТЬ БЛОКИРОВКУ",
                 blue,
                 waterState == "NORMAL" &&
                     controllerOnline == true &&
                     !loading &&
                     alarmLatched
             ) {
-                alarmLatched = false
-
-                prefs.edit()
-                    .putBoolean("alarm_latched", false)
-                    .apply()
-
-                message =
-                    "Блокировка приложения снята. Команда открытия не отправлялась."
-
-                render()
+                resetAlarm()
             }
         )
 
         add(
             valves,
             text(
-                "Это сброс только блокировки приложения, а не аппаратный сброс контроллера. Сброс не открывает краны.",
+                "Кнопка отправляет buzzer=false для выключения звука. Это не гарантирует сброс аппаратной причины тревоги. Краны не открываются.",
                 11f,
                 orange
             )
@@ -661,8 +651,7 @@ class MainActivity : Activity() {
             }
         )
     }
-
-    private fun diagnosticsScreen(root: LinearLayout) {
+        private fun diagnosticsScreen(root: LinearLayout) {
 
         add(root, text("ДИАГНОСТИКА TUYA", 22f, white, true))
 
@@ -904,6 +893,83 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun resetAlarm() {
+
+        if (loading) return
+
+        if (controllerOnline != true) {
+            message = "Сброс запрещён: контроллер не в сети"
+            render()
+            return
+        }
+
+        if (waterState != "NORMAL") {
+            message = "Сброс запрещён: общее состояние контроллера не NORMAL"
+            render()
+            return
+        }
+
+        if (!alarmLatched) {
+            message = "Блокировка приложения уже снята"
+            render()
+            return
+        }
+
+        val buzzerExists =
+            (0 until functions.length()).any { i ->
+                functions.optJSONObject(i)
+                    ?.optString("code") == "buzzer"
+            }
+
+        if (!buzzerExists) {
+            message =
+                "Команда buzzer отсутствует в specification.functions. Сброс не выполнен."
+            render()
+            return
+        }
+
+        loading = true
+        message = "Отправляем Tuya команду выключить звуковой сигнал..."
+        render()
+
+        executor.execute {
+
+            try {
+                val result =
+                    TuyaApi(serverUrl, apiKey)
+                        .sendCommand("buzzer", false)
+
+                handler.post {
+                    loading = false
+
+                    if (result.optBoolean("success", false)) {
+                        alarmLatched = false
+
+                        prefs.edit()
+                            .putBoolean("alarm_latched", false)
+                            .apply()
+
+                        message =
+                            "Tuya приняла buzzer=false. Блокировка приложения снята. Краны не открывались. Если аппаратная тревога остаётся активной, контроллер может снова включить звук."
+                    } else {
+                        message =
+                            "Tuya не подтвердила команду buzzer=false. Блокировка приложения сохранена. Проверьте авторизацию Worker и журнал сервера."
+                    }
+
+                    render()
+                }
+
+            } catch (e: Exception) {
+                handler.post {
+                    loading = false
+                    message =
+                        "Ошибка выключения звука: ${e.message ?: "неизвестная ошибка"}. Блокировка приложения сохранена."
+                    render()
+                }
+            }
+        }
+    }
+
     private fun addSensorDialog() {
 
         val input = EditText(this).apply {
@@ -936,8 +1002,7 @@ class MainActivity : Activity() {
             .setNegativeButton("Отмена", null)
             .show()
     }
-
-    private fun makeFingerprint(
+        private fun makeFingerprint(
         device: JSONObject,
         newFunctions: JSONArray,
         newStatus: JSONArray,
@@ -1309,3 +1374,4 @@ class MainActivity : Activity() {
         }
     }
 }
+
