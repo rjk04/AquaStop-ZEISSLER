@@ -48,18 +48,39 @@ class MainActivity : Activity() {
     @Volatile
     private var polling = false
 
+    private var activityResumed = false
+
     private val autoRefreshRunnable = object : Runnable {
         override fun run() {
-            if (isFinishing || isDestroyed) return
-
-            if (apiKey.isNotBlank() && page != "connection") {
-                refreshTuya(
-                    includeSubDevices = false,
-                    silent = true
-                )
+            if (isFinishing || isDestroyed || !activityResumed) {
+                return
             }
 
-            handler.postDelayed(this, 5000)
+            if (apiKey.isBlank() ||
+                page == "connection" ||
+                loading ||
+                polling ||
+                historyLoading
+            ) {
+                scheduleNextAutoRefresh()
+                return
+            }
+
+            refreshTuya(
+                includeSubDevices = false,
+                silent = true
+            )
+        }
+    }
+
+    private fun scheduleNextAutoRefresh() {
+        handler.removeCallbacks(autoRefreshRunnable)
+
+        if (activityResumed &&
+            !isFinishing &&
+            !isDestroyed
+        ) {
+            handler.postDelayed(autoRefreshRunnable, 5000)
         }
     }
 
@@ -175,12 +196,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
 
-        handler.removeCallbacks(autoRefreshRunnable)
-        handler.postDelayed(autoRefreshRunnable, 5000)
+        activityResumed = true
+        scheduleNextAutoRefresh()
     }
 
     override fun onPause() {
+        activityResumed = false
         handler.removeCallbacks(autoRefreshRunnable)
+
         super.onPause()
     }
 
@@ -1012,7 +1035,23 @@ class MainActivity : Activity() {
         silent: Boolean = false
     ) {
 
-        if (loading || polling || historyLoading) return
+        if (loading || historyLoading) return
+
+        if (polling) {
+
+            if (!silent) {
+                handler.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        refreshTuya(
+                            includeSubDevices = includeSubDevices,
+                            silent = false
+                        )
+                    }
+                }, 300)
+            }
+
+            return
+        }
 
         if (apiKey.isBlank()) {
             if (!silent) {
@@ -1224,6 +1263,10 @@ class MainActivity : Activity() {
 
                     polling = false
 
+                    if (silent) {
+                        scheduleNextAutoRefresh()
+                    }
+
                     val mustRender =
                         !silent ||
                             changed ||
@@ -1248,6 +1291,10 @@ class MainActivity : Activity() {
                     }
 
                     polling = false
+
+                    if (silent) {
+                        scheduleNextAutoRefresh()
+                    }
 
                     message = e.message ?: "Ошибка подключения"
 
