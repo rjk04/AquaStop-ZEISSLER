@@ -1,4 +1,3 @@
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +12,9 @@ android {
         applicationId = "ru.aquastop.zeissler"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "6.0"
+
+        versionCode = 8
+        versionName = "6.1"
     }
 
     compileOptions {
