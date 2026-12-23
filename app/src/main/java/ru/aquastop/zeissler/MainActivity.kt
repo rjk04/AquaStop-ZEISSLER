@@ -422,7 +422,7 @@ class MainActivity : Activity() {
         add(status, text(message, 12f, muted))
         add(status, text("Последняя проверка: $lastCheck", 11f, muted))
         add(status, text("Последнее изменение данных: $lastDataChange", 11f, muted))
-        add(status, text("Автоматическое обновление: КАЖДЫЕ 5 СЕКУНД", 11f, blue))
+        add(status, text("Автоматическое обновление: КАЖДЫЕ 1 СЕКУНД", 11f, blue))
 
         add(root, status)
 
