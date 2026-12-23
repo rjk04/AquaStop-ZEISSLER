@@ -1,3 +1,4 @@
+
 package ru.aquastop.zeissler
 
 import org.json.JSONObject
@@ -8,21 +9,24 @@ class TuyaApi(
     private val serverUrl: String,
     private val apiKey: String
 ) {
+    companion object {
+        private const val CONNECT_TIMEOUT = 8000
+        private const val READ_TIMEOUT = 10000
+    }
 
     private fun request(
         path: String,
         method: String = "GET",
         body: String? = null
     ): JSONObject {
-
         val connection =
             URL("${serverUrl.trimEnd('/')}$path")
                 .openConnection() as HttpURLConnection
 
         try {
             connection.requestMethod = method
-            connection.connectTimeout = 15000
-            connection.readTimeout = 20000
+            connection.connectTimeout = CONNECT_TIMEOUT
+            connection.readTimeout = READ_TIMEOUT
 
             connection.setRequestProperty("X-API-Key", apiKey)
             connection.setRequestProperty("Accept", "application/json")
@@ -42,14 +46,14 @@ class TuyaApi(
             val responseCode = connection.responseCode
 
             val responseText = if (responseCode in 200..299) {
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use {
-                    it.readText()
-                }
+                connection.inputStream
+                    .bufferedReader(Charsets.UTF_8)
+                    .use { it.readText() }
             } else {
-                val errorStream = connection.errorStream
-                val errorText = errorStream?.bufferedReader(Charsets.UTF_8)?.use {
-                    it.readText()
-                } ?: "Нет подробностей ошибки"
+                val errorText = connection.errorStream
+                    ?.bufferedReader(Charsets.UTF_8)
+                    ?.use { it.readText() }
+                    ?: "Нет подробностей ошибки"
 
                 throw Exception(
                     "Ошибка сервера $responseCode: $errorText"
@@ -58,44 +62,36 @@ class TuyaApi(
 
             return JSONObject(responseText)
 
+        } catch (e: Exception) {
+            throw Exception(
+                "Ошибка запроса $path: ${e.message ?: "нет ответа"}",
+                e
+            )
         } finally {
             connection.disconnect()
         }
     }
 
-    // Основная информация о контроллере
-    fun getOverview(): JSONObject {
-        return request("/api/overview")
-    }
+    fun getOverview(): JSONObject =
+        request("/api/overview")
 
-    // Подчинённые устройства
-    fun getSubDevices(): JSONObject {
-        return request("/api/sub-devices")
-    }
+    fun getSubDevices(): JSONObject =
+        request("/api/sub-devices")
 
-    // Спецификация контроллера
-    fun getSpecification(): JSONObject {
-        return request("/api/specification")
-    }
+    fun getSpecification(): JSONObject =
+        request("/api/specification")
 
-    // История изменений параметров и тревог
-    fun getReportLogs(): JSONObject {
-        return request("/api/report-logs")
-    }
+    fun getReportLogs(): JSONObject =
+        request("/api/report-logs")
 
-    // Управление командами контроллера
-    fun sendCommand(
-        code: String,
-        value: Any
-    ): JSONObject {
-
+    fun sendCommand(code: String, value: Any): JSONObject {
         val body = JSONObject()
             .put("code", code)
             .put("value", value)
             .toString()
 
         return request(
-            path = "/api/command",
+            "/api/command",
             method = "POST",
             body = body
         )
