@@ -390,7 +390,7 @@ class MainActivity : Activity() {
         add(
             root,
             text(
-                "ZEISSLER · TUYA CLOUD · VERSION 6.0",
+                "ZEISSLER · TUYA CLOUD · VERSION 6.1",
                 11f,
                 blue,
                 true
