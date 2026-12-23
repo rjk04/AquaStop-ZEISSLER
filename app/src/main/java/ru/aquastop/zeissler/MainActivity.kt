@@ -80,7 +80,7 @@ class MainActivity : Activity() {
             !isFinishing &&
             !isDestroyed
         ) {
-            handler.postDelayed(autoRefreshRunnable, 5000)
+            handler.postDelayed(autoRefreshRunnable, 1000)
         }
     }
 
